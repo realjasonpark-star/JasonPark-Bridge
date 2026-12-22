@@ -89,8 +89,13 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     FetchContent_MakeAvailable(vst3sdk)
 
     # ---- VST3 wrapper template: JasonParkBridge.vst3 ---------------------
+    # SingleComponentEffect is not part of the SDK's prebuilt `sdk` static
+    # library; like the SDK's own "again" sample, the plug-in compiles
+    # vstsinglecomponenteffect.cpp itself.
     add_library(JasonParkBridge MODULE
         Source/Wrapper/BridgeWrapper.cpp
+        ${vst3sdk_SOURCE_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp
+        ${vst3sdk_SOURCE_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.h
         ${JPB_COMMON_SOURCES}
         ${JPB_COMMON_HEADERS}
     )
