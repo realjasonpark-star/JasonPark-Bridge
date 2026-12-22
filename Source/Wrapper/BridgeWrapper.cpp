@@ -1,0 +1,2639 @@
+// ============================================================================
+//  JasonPark Bridge - Wrapper/BridgeWrapper.cpp
+//  Windows x64 VST 3.8.0 wrapper (single-component Audio Module Class).
+//
+//    * x64 VST2 DLL : direct in-process LoadLibraryW (lowest latency), or
+//                     x64 helper sandbox when bridge.ini sandbox_x64 = 1
+//    * x86 VST2 DLL : JasonParkBridgeHelper32.exe + BridgeProtocol.h shared
+//                     memory IPC (crash-isolated, watchdog, silent fallback)
+//
+//  Built against Steinberg VST 3 SDK v3.8.0 (MIT) via CMake FetchContent.
+// ============================================================================
+
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#  define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "public.sdk/source/vst/vstsinglecomponenteffect.h"
+#include "public.sdk/source/main/pluginfactory.h"
+#include "pluginterfaces/base/funknownimpl.h"
+#include "pluginterfaces/base/ibstream.h"
+#include "pluginterfaces/base/ustring.h"
+#include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/vst/ivstevents.h"
+#include "pluginterfaces/vst/ivstparameterchanges.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
+#include "pluginterfaces/vst/vstspeaker.h"
+#include "public.sdk/source/vst/vstbus.h"
+#include "public.sdk/source/vst/vstparameters.h"
+
+#include "BridgeConfig.h"
+#include "BridgeProtocol.h"
+#include "Fuid.h"
+#include "SehGuard.h"
+#include "Vst2Abi.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace jpb::wrapper {
+
+using namespace Steinberg;
+using namespace Steinberg::Vst;
+using jpb::vst2::AEffect;
+using jpb::vst2::VstPluginMainProc;
+using jpb::vst2::VstTimeInfo;
+using jpb::vst2::VstMidiEvent;
+using jpb::vst2::VstEvents;
+using jpb::vst2::VstEvent;
+using jpb::vst2::VstInt32;
+using jpb::vst2::VstIntPtr;
+using jpb::vst2::ERect;
+
+// ---------------------------------------------------------------------------
+//  String helpers
+// ---------------------------------------------------------------------------
+static std::string wideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0,
+                                nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), n, nullptr,
+                        nullptr);
+    return out;
+}
+
+static std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) {
+        // fall back to ANSI code page
+        n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) return {};
+        std::wstring w(static_cast<std::size_t>(n), L'\0');
+        MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+        return w;
+    }
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+// UTF-8 -> UTF-16 into a fixed char16 buffer (null terminated).
+static void copyUtf8ToChar16(const std::string& utf8, char16* dst, int cap) {
+    if (!dst || cap <= 0) return;
+    dst[0] = 0;
+    if (utf8.empty()) return;
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, utf8.c_str(), static_cast<int>(utf8.size()),
+                                        nullptr, 0);
+    if (n <= 0) return;
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), w.data(), n) <= 0)
+        MultiByteToWideChar(CP_ACP, 0, utf8.c_str(), static_cast<int>(utf8.size()), w.data(), n);
+    const int c = std::min<int>(cap - 1, n);
+    for (int i = 0; i < c; ++i) dst[i] = static_cast<char16>(w[static_cast<std::size_t>(i)]);
+    dst[c] = 0;
+}
+
+// Raw ANSI (system code page, as returned by VST2 plug-ins) -> UTF-16.
+static void copyAnsiToChar16(const std::string& ansi, char16* dst, int cap) {
+    if (!dst || cap <= 0) return;
+    dst[0] = 0;
+    if (ansi.empty()) return;
+    int n = MultiByteToWideChar(CP_ACP, 0, ansi.c_str(), static_cast<int>(ansi.size()), nullptr, 0);
+    if (n <= 0) {
+        copyUtf8ToChar16(ansi, dst, cap);
+        return;
+    }
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, ansi.c_str(), static_cast<int>(ansi.size()), w.data(), n);
+    const int c = std::min<int>(cap - 1, n);
+    for (int i = 0; i < c; ++i) dst[i] = static_cast<char16>(w[static_cast<std::size_t>(i)]);
+    dst[c] = 0;
+}
+
+static std::wstring dirnameOf(const std::wstring& path) {
+    std::size_t pos = path.find_last_of(L"\\/");
+    return (pos == std::wstring::npos) ? std::wstring(L".") : path.substr(0, pos);
+}
+
+static bool fileExists(const std::wstring& path) {
+    DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static bool readFileBytes(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > (64LL << 20)) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize(static_cast<std::size_t>(sz.QuadPart));
+    DWORD read = 0;
+    if (sz.QuadPart > 0 && !ReadFile(h, out.data(), static_cast<DWORD>(sz.QuadPart), &read, nullptr)) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize(read);
+    CloseHandle(h);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Module configuration (bridge.ini beside the bundle)
+// ---------------------------------------------------------------------------
+struct ModuleConfig {
+    bool loaded = false;
+    BridgeConfig cfg;
+    std::wstring moduleDir;
+    std::wstring bundleRoot;
+    std::wstring iniPath;
+    Fuid16 uid;
+};
+
+static ModuleConfig g_module;
+static std::once_flag g_moduleOnce;
+
+static void ensureModuleConfig() {
+    std::call_once(g_moduleOnce, [] {
+        ModuleConfig& m = g_module;
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&ensureModuleConfig), &self);
+        wchar_t buf[MAX_PATH * 4]{};
+        DWORD n = GetModuleFileNameW(self, buf, static_cast<DWORD>(std::size(buf)));
+        std::wstring moduleFile(buf, n);
+        m.moduleDir = dirnameOf(moduleFile);
+        // <Name>.vst3/Contents/x86_64-win/Binary.vst3 -> bundle root is two levels up
+        m.bundleRoot = dirnameOf(dirnameOf(m.moduleDir));
+
+        const std::wstring candidates[] = {
+            dirnameOf(dirnameOf(m.moduleDir)) + L"\\Resources\\bridge.ini",  // bundle Resources
+            m.moduleDir + L"\\bridge.ini",
+            dirnameOf(dirnameOf(dirnameOf(m.moduleDir))) + L"\\bridge.ini",
+        };
+        std::string text;
+        bool found = false;
+        for (const std::wstring& c : candidates) {
+            if (readFileBytes(c, text)) {
+                m.iniPath = c;
+                found = true;
+                break;
+            }
+        }
+        std::string err;
+        if (found && parseBridgeIni(text, m.cfg, &err)) {
+            m.loaded = true;
+        } else {
+            // Sensible defaults so the module still loads and reports silence.
+            m.cfg = BridgeConfig{};
+            m.cfg.arch = "x86";
+            m.cfg.name = "JasonPark Bridge (bridge.ini missing)";
+            m.cfg.vendor = "JasonPark Audio";
+            m.cfg.category = "Fx";
+            m.cfg.uid = fuidToHex(hashFuid128("JPB|fallback|" + wideToUtf8(m.moduleDir)));
+        }
+        Fuid16 uid;
+        if (fuidFromHex(m.cfg.uid, uid)) m.uid = uid;
+        else m.uid = makePluginFuid(m.cfg.name, m.cfg.vendor, m.cfg.vst2UniqueId, m.cfg.dllPath);
+    });
+}
+
+// ---------------------------------------------------------------------------
+//  Parameter metadata
+// ---------------------------------------------------------------------------
+struct ParamMeta {
+    std::string name;       // raw ANSI from VST2 plug-in
+    std::string label;
+    std::string display;
+    std::string shortLabel;
+    uint32_t flags = 0;
+    int32_t stepCount = 0;
+    int32_t minInteger = 0;
+    int32_t maxInteger = 0;
+    bool canAutomate = true;
+    bool propsValid = false;
+};
+
+struct NotifyItem {
+    int32_t index;
+    float value;
+    uint8_t kind;  // 0 performEdit, 1 beginEdit, 2 endEdit, 3 updateDisplay
+};
+
+static constexpr uint32_t kUiNotifyCapacity = 512;
+static constexpr uint32_t kUiNotifyMask = kUiNotifyCapacity - 1;
+
+static float clamp01f(float v) {
+    if (std::isnan(v)) return 0.0f;
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static uint32_t countTrailingZeros(uint32_t bits) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, bits);
+    return static_cast<uint32_t>(idx);
+#else
+    return static_cast<uint32_t>(__builtin_ctz(bits));
+#endif
+}
+
+// ---------------------------------------------------------------------------
+//  Helper process client (x86 / x64 sandbox)
+// ---------------------------------------------------------------------------
+struct HelperClient {
+    HANDLE process = nullptr;
+    HANDLE job = nullptr;
+    HANDLE shmMapping = nullptr;
+    HANDLE chunkMapping = nullptr;
+    SharedState* shm = nullptr;
+    uint8_t* chunk = nullptr;
+    HANDLE ctrlReq = nullptr;
+    HANDLE ctrlAck = nullptr;
+    HANDLE audioReq = nullptr;
+    HANDLE audioAck = nullptr;
+    HANDLE guiReq = nullptr;
+    std::wstring baseName;
+    std::wstring reqName;
+    std::wstring ackName;
+    SRWLOCK callLock = SRWLOCK_INIT;
+    uint64_t reqCounter = 0;
+    uint32_t rtTimeoutMs = kDefaultRtTimeoutMs;
+    uint32_t ctrlTimeoutMs = kDefaultCtrlTimeoutMs;
+    std::atomic<bool> faulted{false};
+    std::atomic<bool> exited{false};
+    std::atomic<bool> crashed{false};
+    bool ready = false;
+    std::string lastError;
+
+    static std::wstring findExecutable(const std::wstring& moduleDir, bool x64Target) {
+        std::vector<std::wstring> dirs;
+        dirs.push_back(moduleDir);
+        dirs.push_back(moduleDir + L"\\..");
+        dirs.push_back(moduleDir + L"\\..\\..");
+        dirs.push_back(moduleDir + L"\\..\\..\\..");
+        dirs.push_back(moduleDir + L"\\..\\..\\..\\..");
+        std::vector<std::wstring> names;
+        if (x64Target) {
+            names = {L"JasonParkBridgeHelper64.exe", L"JasonParkBridgeProbe64.exe"};
+        } else {
+            names = {L"JasonParkBridgeHelper32.exe"};
+        }
+        for (const auto& d : dirs) {
+            for (const auto& n : names) {
+                std::wstring p = d + L"\\" + n;
+                if (fileExists(p)) {
+                    wchar_t full[MAX_PATH * 4]{};
+                    if (GetFullPathNameW(p.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr))
+                        return std::wstring(full);
+                    return p;
+                }
+            }
+        }
+        return {};
+    }
+
+    bool start(const BridgeConfig& cfg, const std::wstring& moduleDir, bool x64Helper, std::string& err) {
+        rtTimeoutMs = static_cast<uint32_t>(cfg.rtTimeoutMs > 0 ? cfg.rtTimeoutMs : kDefaultRtTimeoutMs);
+        ctrlTimeoutMs =
+            static_cast<uint32_t>(cfg.ctrlTimeoutMs > 0 ? cfg.ctrlTimeoutMs : kDefaultCtrlTimeoutMs);
+
+        const std::wstring exe = findExecutable(moduleDir, x64Helper);
+        if (exe.empty()) {
+            err = x64Helper ? "JasonParkBridgeProbe64.exe / Helper64.exe not found"
+                            : "JasonParkBridgeHelper32.exe not found";
+            return false;
+        }
+
+        static std::atomic<uint32_t> s_counter{0};
+        std::wstring base;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            const uint32_t n = s_counter.fetch_add(1);
+            base = L"Local\\JPB_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+                   std::to_wstring(GetTickCount64() & 0xFFFFFFULL) + L"_" + std::to_wstring(n);
+            baseName = base;
+            reqName = base + L"_creq";
+            ackName = base + L"_cack";
+
+            shmMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            static_cast<DWORD>(sizeof(SharedState)), base.c_str());
+            if (shmMapping) {
+                if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                    CloseHandle(shmMapping);
+                    shmMapping = nullptr;
+                    continue;
+                }
+                break;
+            }
+        }
+        if (!shmMapping) {
+            err = "CreateFileMapping failed";
+            return false;
+        }
+        void* view = MapViewOfFile(shmMapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedState));
+        if (!view) {
+            err = "MapViewOfFile(shm) failed";
+            stop();
+            return false;
+        }
+        shm = static_cast<SharedState*>(view);
+        initSharedState(*shm, static_cast<uint32_t>(GetCurrentProcessId()), 48000, 1024,
+                        static_cast<uint32_t>(std::max(0, cfg.inputs)),
+                        static_cast<uint32_t>(std::max(0, cfg.outputs)));
+        shm->header.useDouble = cfg.doublePrecision ? 1u : 0u;
+        shm->header.protocolFlags = (x64Helper ? kPfHelper64 : 0u) | (cfg.sandboxX64 ? kPfSandboxX64 : 0u);
+        shm->header.state = kStateLoading;
+
+        std::wstring chunkName = base + L"_chunk";
+        chunkMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                          static_cast<DWORD>(kChunkCapacity), chunkName.c_str());
+        if (chunkMapping) {
+            chunk = static_cast<uint8_t*>(
+                MapViewOfFile(chunkMapping, FILE_MAP_ALL_ACCESS, 0, 0, kChunkCapacity));
+        }
+
+        auto makeEvent = [](const std::wstring& name) {
+            return CreateEventW(nullptr, FALSE, FALSE, name.c_str());
+        };
+        ctrlReq = makeEvent(reqName);
+        ctrlAck = makeEvent(ackName);
+        audioReq = makeEvent(base + L"_areq");
+        audioAck = makeEvent(base + L"_aack");
+        guiReq = makeEvent(base + L"_greq");
+        if (!ctrlReq || !ctrlAck || !audioReq || !audioAck) {
+            err = "CreateEvent failed";
+            stop();
+            return false;
+        }
+
+        const std::wstring dllW = utf8ToWide(cfg.dllPath);
+        std::wstring cmd = L"\"" + exe + L"\" --shm \"" + base + L"\" --req \"" + reqName +
+                           L"\" --ack \"" + ackName + L"\" --dll \"" + dllW + L"\" --parent-pid " +
+                           std::to_wstring(GetCurrentProcessId());
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+        if (!CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, flags, nullptr,
+                            nullptr, &si, &pi)) {
+            err = "CreateProcess(helper) failed, error " + std::to_string(GetLastError());
+            stop();
+            return false;
+        }
+        process = pi.hProcess;
+        job = CreateJobObjectW(nullptr, nullptr);
+        if (job) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+            AssignProcessToJobObject(job, process);  // best effort (nested job restrictions)
+        }
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+
+        // Wait for the helper to finish loading the plug-in
+        const ULONGLONG deadline = GetTickCount64() + kInitTimeoutMs;
+        for (;;) {
+            const uint32_t st = load32(shm->header.state, std::memory_order_acquire);
+            if (st == kStateReady) {
+                ready = true;
+                break;
+            }
+            if (st == kStateFailed) {
+                lastError = shm->call.text;
+                faulted.store(true);
+                err = lastError.empty() ? "plug-in load failed" : lastError;
+                stop();
+                return false;
+            }
+            if (WaitForSingleObject(ctrlAck, 25) == WAIT_OBJECT_0) continue;
+            if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+                lastError = "helper process exited during initialisation";
+                faulted.store(true);
+                err = lastError;
+                return false;
+            }
+            if (GetTickCount64() >= deadline) {
+                lastError = "helper initialisation timed out";
+                faulted.store(true);
+                err = lastError;
+                stop();
+                return false;
+            }
+        }
+        if (shm->header.pluginCrashed) {
+            lastError = "plug-in crashed during initialisation";
+            faulted.store(true);
+            crashed.store(true);
+            err = lastError;
+            stop();
+            return false;
+        }
+        return true;
+    }
+
+    bool checkAlive() {
+        if (exited.load(std::memory_order_acquire)) return false;
+        if (process && WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+            exited.store(true, std::memory_order_release);
+            faulted.store(true, std::memory_order_release);
+            if (lastError.empty()) lastError = "helper process exited unexpectedly";
+            return false;
+        }
+        if (shm && shm->header.pluginCrashed) {
+            faulted.store(true, std::memory_order_release);
+            crashed.store(true, std::memory_order_release);
+            if (lastError.empty()) lastError = "plug-in crashed inside helper";
+            return false;
+        }
+        if (shm && load32(shm->header.state, std::memory_order_acquire) == kStateClosed) {
+            faulted.store(true, std::memory_order_release);
+            if (lastError.empty()) lastError = "helper closed";
+            return false;
+        }
+        return true;
+    }
+
+    // Synchronous control RPC. Returns true when a valid reply was received.
+    bool call(CallKind kind, int32_t index, int64_t value, float opt, const void* inData,
+              uint32_t inBytes, const char* inText, int64_t& result, int32_t& result32,
+              std::string* reply, std::vector<uint8_t>* outData) {
+        result = 0;
+        result32 = 0;
+        if (!shm || !ctrlReq || !ctrlAck) return false;
+        if (faulted.load(std::memory_order_acquire) && kind != CallKind::kShutdown) return false;
+
+        AcquireSRWLockExclusive(&callLock);
+        CallChannel& c = shm->call;
+        const uint64_t seq = ++reqCounter;
+        c.kind = static_cast<uint32_t>(kind);
+        c.opcode = 0;
+        c.index = index;
+        c.value = value;
+        c.opt = opt;
+        c.dataBytes = inBytes;
+        c.result = 0;
+        c.result32 = 0;
+        c.flags = 0;
+        c.text[0] = 0;
+        std::memset(c.inText, 0, sizeof(c.inText));
+        if (inText) {
+            for (std::size_t i = 0; i + 1 < sizeof(c.inText) && inText[i]; ++i) c.inText[i] = static_cast<uint8_t>(inText[i]);
+        }
+        if (inData && inBytes > 0 && chunk) {
+            const uint32_t copyBytes = std::min<uint32_t>(inBytes, kChunkCapacity);
+            std::memcpy(chunk, inData, copyBytes);
+            c.dataBytes = copyBytes;
+        }
+        store32(c.state, kCallBusy, std::memory_order_relaxed);
+        store64(c.reqSeq, seq, std::memory_order_release);
+        SetEvent(ctrlReq);
+
+        const ULONGLONG deadline = GetTickCount64() + ctrlTimeoutMs;
+        bool done = false;
+        for (;;) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            const DWORD waitMs = static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, 50));
+            WaitForSingleObject(ctrlAck, waitMs);
+            if (load64(c.ackSeq, std::memory_order_acquire) == seq) {
+                done = true;
+                break;
+            }
+            if (!checkAlive()) break;
+        }
+        if (!done) {
+            if (exited.load(std::memory_order_acquire) || crashed.load(std::memory_order_acquire)) {
+                faulted.store(true, std::memory_order_release);
+                lastError = "plug-in / helper crashed";
+            } else {
+                recordControlTimeout(*shm);
+                faulted.store(true, std::memory_order_release);
+                lastError = "control call timed out";
+            }
+            ReleaseSRWLockExclusive(&callLock);
+            return false;
+        }
+
+        const uint32_t state = load32(c.state, std::memory_order_relaxed);
+        result = c.result;
+        result32 = c.result32;
+        const uint32_t outBytes = std::min<uint32_t>(c.dataBytes, kChunkCapacity);
+        if (reply) {
+            char tmp[sizeof(c.text) + 1];
+            std::memcpy(tmp, c.text, sizeof(c.text));
+            tmp[sizeof(c.text)] = 0;
+            reply->assign(tmp);
+        }
+        if (outData) {
+            outData->resize(outBytes);
+            if (outBytes > 0 && chunk) std::memcpy(outData->data(), chunk, outBytes);
+        }
+        ReleaseSRWLockExclusive(&callLock);
+
+        if (state == kCallCrashed) {
+            faulted.store(true, std::memory_order_release);
+            crashed.store(true, std::memory_order_release);
+            lastError = "plug-in crashed";
+            return false;
+        }
+        if (state == kCallTimeout) {
+            faulted.store(true, std::memory_order_release);
+            lastError = "plug-in timeout";
+            return false;
+        }
+        return true;
+    }
+
+    void stop() {
+        if (shm && process && !exited.load()) {
+            const uint32_t st = load32(shm->header.state, std::memory_order_acquire);
+            if (st == kStateReady) {
+                const uint64_t seq = ++reqCounter;
+                shm->call.kind = static_cast<uint32_t>(CallKind::kShutdown);
+                store32(shm->call.state, kCallBusy, std::memory_order_relaxed);
+                store64(shm->call.reqSeq, seq, std::memory_order_release);
+                if (ctrlReq) SetEvent(ctrlReq);
+                const ULONGLONG deadline = GetTickCount64() + 600;
+                while (GetTickCount64() < deadline) {
+                    if (WaitForSingleObject(process, 20) == WAIT_OBJECT_0) break;
+                    if (load64(shm->call.ackSeq, std::memory_order_acquire) == seq) {
+                        WaitForSingleObject(process, 500);
+                        break;
+                    }
+                }
+            }
+        }
+        if (process) {
+            if (WaitForSingleObject(process, 300) != WAIT_OBJECT_0) {
+                TerminateProcess(process, 0);
+                WaitForSingleObject(process, 500);
+            }
+            CloseHandle(process);
+            process = nullptr;
+        }
+        if (job) {
+            CloseHandle(job);  // KILL_ON_JOB_CLOSE cleans up a stuck helper
+            job = nullptr;
+        }
+        if (chunk) UnmapViewOfFile(chunk);
+        if (chunkMapping) CloseHandle(chunkMapping);
+        if (shm) UnmapViewOfFile(shm);
+        if (shmMapping) CloseHandle(shmMapping);
+        if (ctrlReq) CloseHandle(ctrlReq);
+        if (ctrlAck) CloseHandle(ctrlAck);
+        if (audioReq) CloseHandle(audioReq);
+        if (audioAck) CloseHandle(audioAck);
+        if (guiReq) CloseHandle(guiReq);
+        chunk = nullptr;
+        chunkMapping = nullptr;
+        shm = nullptr;
+        shmMapping = nullptr;
+        ctrlReq = ctrlAck = audioReq = audioAck = guiReq = nullptr;
+        ready = false;
+    }
+};
+
+// ---------------------------------------------------------------------------
+//  Forward declarations
+// ---------------------------------------------------------------------------
+class BridgeComponent;
+class BridgePlugView;
+
+static SRWLOCK g_effectMapLock = SRWLOCK_INIT;
+static std::unordered_map<AEffect*, BridgeComponent*> g_effectMap;
+static thread_local BridgeComponent* tlsSelf = nullptr;
+static VstIntPtr JPB_VST_CALLBACK inProcessAudioMaster(AEffect* effect, VstInt32 opcode,
+                                                        VstInt32 index, VstIntPtr value, void* ptr,
+                                                        float opt);
+
+static BridgeComponent* lookupComponent(AEffect* effect) {
+    AcquireSRWLockShared(&g_effectMapLock);
+    auto it = g_effectMap.find(effect);
+    BridgeComponent* c = (it == g_effectMap.end()) ? nullptr : it->second;
+    ReleaseSRWLockShared(&g_effectMapLock);
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+//  BridgePlugView
+// ---------------------------------------------------------------------------
+class BridgePlugView final : public IPlugView {
+public:
+    explicit BridgePlugView(BridgeComponent* comp) : mComp(comp) {}
+
+    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+        if (!obj) return kInvalidArgument;
+        if (std::memcmp(iid, IPlugView::iid, sizeof(TUID)) == 0) {
+            *obj = this;
+            addRef();
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef() override { return static_cast<uint32>(++mRefCount); }
+    uint32 PLUGIN_API release() override {
+        const uint32 r = static_cast<uint32>(--mRefCount);
+        if (r == 0) delete this;
+        return r;
+    }
+
+    tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override {
+        return (type && std::strcmp(type, kPlatformTypeHWND) == 0) ? kResultTrue : kResultFalse;
+    }
+    tresult PLUGIN_API attached(void* parent, FIDString type) override;
+    tresult PLUGIN_API removed() override;
+    tresult PLUGIN_API onWheel(float) override { return kResultFalse; }
+    tresult PLUGIN_API onKeyDown(char16, int16, int16) override { return kResultFalse; }
+    tresult PLUGIN_API onKeyUp(char16, int16, int16) override { return kResultFalse; }
+    tresult PLUGIN_API getSize(ViewRect* size) override {
+        if (!size) return kInvalidArgument;
+        *size = mRect;
+        return kResultOk;
+    }
+    tresult PLUGIN_API onSize(ViewRect* newSize) override {
+        if (!newSize) return kInvalidArgument;
+        mRect = *newSize;
+        return kResultOk;
+    }
+    tresult PLUGIN_API onFocus(TBool) override { return kResultFalse; }
+    tresult PLUGIN_API setFrame(IPlugFrame* frame) override {
+        if (mFrame) mFrame->release();
+        mFrame = frame;
+        if (mFrame) mFrame->addRef();
+        return kResultOk;
+    }
+    tresult PLUGIN_API canResize() override { return kResultFalse; }
+    tresult PLUGIN_API checkSizeConstraint(ViewRect* rect) override {
+        return rect ? kResultOk : kInvalidArgument;
+    }
+
+    void updateSize(int w, int h) {
+        mRect.left = 0;
+        mRect.top = 0;
+        mRect.right = w;
+        mRect.bottom = h;
+    }
+    void requestHostResize(int w, int h) {
+        updateSize(w, h);
+        if (mFrame) {
+            ViewRect r{0, 0, w, h};
+            mFrame->resizeView(this, &r);
+        }
+    }
+    IPlugFrame* frame() const { return mFrame; }
+    bool isAttached() const { return mAttached; }
+
+private:
+    ~BridgePlugView() {
+        if (mFrame) mFrame->release();
+        mFrame = nullptr;
+    }
+    std::atomic<uint32> mRefCount{0};
+    BridgeComponent* mComp = nullptr;
+    IPlugFrame* mFrame = nullptr;
+    ViewRect mRect{0, 0, 480, 320};
+    bool mAttached = false;
+};
+
+// ---------------------------------------------------------------------------
+//  BridgeComponent
+// ---------------------------------------------------------------------------
+class BridgeComponent : public SingleComponentEffect {
+public:
+    BridgeComponent();
+    ~BridgeComponent() override;
+
+    static FUnknown* createInstance(void*) {
+        return static_cast<IAudioProcessor*>(new BridgeComponent());
+    }
+
+    // IPluginBase
+    tresult PLUGIN_API initialize(FUnknown* context) override;
+    tresult PLUGIN_API terminate() override;
+    // IComponent
+    tresult PLUGIN_API setActive(TBool state) override;
+    tresult PLUGIN_API setState(IBStream* state) override;
+    tresult PLUGIN_API getState(IBStream* state) override;
+    // IEditController
+    tresult PLUGIN_API setEditorState(IBStream*) override { return kResultOk; }
+    tresult PLUGIN_API getEditorState(IBStream*) override { return kResultOk; }
+    tresult PLUGIN_API setComponentState(IBStream*) override { return kResultOk; }
+    ParamValue PLUGIN_API getParamNormalized(ParamID tag) override;
+    tresult PLUGIN_API setParamNormalized(ParamID tag, ParamValue value) override;
+    tresult PLUGIN_API getParamStringByValue(ParamID tag, ParamValue valueNormalized,
+                                             String128 string) override;
+    tresult PLUGIN_API getParamValueByString(ParamID tag, TChar* string,
+                                             ParamValue& valueNormalized) override;
+    IPlugView* PLUGIN_API createView(FIDString name) override;
+    // IAudioProcessor
+    tresult PLUGIN_API setupProcessing(ProcessSetup& newSetup) override;
+    tresult PLUGIN_API canProcessSampleSize(int32 symbolicSampleSize) override;
+    uint32 PLUGIN_API getLatencySamples() override { return mInitialDelay; }
+    uint32 PLUGIN_API getTailSamples() override { return mTailSize > 0 ? mTailSize : kNoTail; }
+    tresult PLUGIN_API setProcessing(TBool state) override { return state ? kResultOk : kResultOk; }
+    tresult PLUGIN_API process(ProcessData& data) override;
+
+    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+        return SingleComponentEffect::queryInterface(iid, obj);
+    }
+    REFCOUNT_METHODS(SingleComponentEffect)
+
+    // ---- callbacks used by views / audioMaster ----
+    AEffect* effect() const { return mEffect; }
+    VstIntPtr handleAudioMaster(VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt);
+    bool viewAttached(BridgePlugView* view, void* hwnd);
+    void viewRemoved(BridgePlugView* view);
+    bool viewNeedsInitialRect(int& w, int& h);
+
+    // ---- helper / IPC operations ----
+    bool editOpen(void* parent);
+    void editClose();
+    bool editGetRect(int& w, int& h);
+
+private:
+    enum class Mode { kNone, kInProcess, kHelper };
+    Mode mMode = Mode::kNone;
+
+    // common metadata
+    uint32_t mNumParams = 0;
+    uint32_t mNumInputs = 2;
+    uint32_t mNumOutputs = 2;
+    uint32_t mNumPrograms = 0;
+    uint32_t mInitialDelay = 0;
+    uint32_t mTailSize = 0;
+    bool mCanDouble = false;
+    bool mUseDouble = false;
+    bool mHasEditor = false;
+    bool mIsSynth = false;
+    bool mProgramChunks = false;
+    bool mReady = false;
+    bool mFaulted = false;
+    bool mActive = false;
+    std::string mLoadError;
+
+    double mSampleRate = 48000.0;
+    int32_t mMaxBlockSize = 1024;
+
+    std::vector<ParamMeta> mMeta;
+    std::atomic<float> mParamValues[kMaxParams];
+    std::atomic<uint32_t> mDirty[(kMaxParams + 31) / 32];
+    static constexpr uint32_t kDirtyWords = (kMaxParams + 31) / 32;
+
+    // helper backend
+    HelperClient mHelper;
+    bool mUseHelper = false;
+    uint64_t mLastEditSeq = 0;
+    uint64_t mLastResizeSeq = 0;
+    uint32_t mLastHelperTimeoutCount = 0;
+
+    // in-process backend
+    HMODULE mDll = nullptr;
+    AEffect* mEffect = nullptr;
+    VstPluginMainProc mEntry = nullptr;
+    std::wstring mDllPathW;
+
+    // in-process audioMaster support
+    VstTimeInfo mTimeInfo{};
+    std::vector<VstMidiEvent> mInMidi;
+    std::vector<uint8_t> mInEventsBuf;
+    std::vector<VstMidiEvent> mOutMidi;
+    std::atomic<uint32_t> mOutMidiCount{0};
+    std::atomic<uint64_t> mResizeSeq{0};
+    std::atomic<int32_t> mResizeW{0};
+    std::atomic<int32_t> mResizeH{0};
+    std::atomic<bool> mIoChanged{false};
+
+    // UI notifications (in-process plugin -> monitor thread -> host)
+    NotifyItem mNotifyQueue[kUiNotifyCapacity]{};
+    uint32_t mNotifyHead = 0;
+    uint32_t mNotifyTail = 0;
+    SRWLOCK mNotifyLock = SRWLOCK_INIT;
+
+    // view + monitor
+    std::atomic<BridgePlugView*> mActiveView{nullptr};
+    HANDLE mMonitorThread = nullptr;
+    HANDLE mMonitorStop = nullptr;
+    std::atomic<bool> mTerminating{false};
+
+    // ---- helpers ----
+    void markParamDirty(uint32_t tag) {
+        if (tag < kMaxParams) {
+            mDirty[tag >> 5].fetch_or(1u << (tag & 31), std::memory_order_release);
+        }
+    }
+    void applyParamToBackend(int32_t index, float value);
+    void drainDirtyParams();
+    void collectInputParamChanges(IParameterChanges* changes);
+    void pushInMidi(uint8_t status, uint8_t d1, uint8_t d2, int32 deltaFrames);
+    void buildMidiFromEvents(IEventList* events);
+    void fillTimeSnapshot(ProcessContext* pc);
+    bool backendProcess(ProcessData& data, bool useDouble, int32 n);
+    bool backendProcessHelper(ProcessData& data, bool useDouble, int32 n);
+    bool backendProcessInProcess(ProcessData& data, bool useDouble, int32 n);
+    void appendMidiOut(IEventList* out, const VstMidiEvent& me);
+    void pushUiNotify(int32_t index, float value, uint8_t kind);
+    void drainUiNotify();
+
+    // backend ops (branch on mode)
+    void backendSetSampleRate(double sr);
+    void backendSetBlockSize(int32 bs);
+    void backendSetMainsChanged(bool on);
+    bool backendSetParam(int32_t index, float v);
+    bool backendSetParamBulk(const std::vector<float>& vals);
+    void backendRefreshParams(std::vector<float>& out);
+    int32_t backendGetProgram();
+    bool backendSetProgram(int32_t prog);
+    std::string backendQueryString(CallKind kind, int32_t index = 0);
+    int64_t backendQueryInt(CallKind kind, int32_t index = 0);
+    bool backendCanDo(const std::string& what);
+    bool backendString2Param(int32_t index, const std::string& text);
+    bool backendGetChunk(int32_t index, std::vector<uint8_t>& out);
+    bool backendSetChunk(int32_t index, const std::vector<uint8_t>& data);
+    std::string backendGetParamDisplay(int32_t index);
+
+    // in-process lifecycle
+    bool loadInProcess(const BridgeConfig& cfg, std::string& err);
+    void unloadInProcess();
+    void loadHelperMetadata();
+    void loadInProcessMetadata();
+    void buildParametersFromMeta();
+    std::string metaDisplayFor(uint32_t tag) const;
+
+    // monitor thread
+    static DWORD WINAPI monitorThreadProc(LPVOID param);
+    void monitorLoop();
+    void notifyViewResize(int32_t w, int32_t h);
+    void finishStateUpdate(const std::vector<float>& vals);
+};
+
+// ---------------------------------------------------------------------------
+//  in-process audioMaster callback
+// ---------------------------------------------------------------------------
+static VstIntPtr JPB_VST_CALLBACK inProcessAudioMaster(AEffect* effect, VstInt32 opcode,
+                                                        VstInt32 index, VstIntPtr value,
+                                                        void* ptr, float opt) {
+    BridgeComponent* self = tlsSelf;
+    if (!self || (self->effect() != nullptr && self->effect() != effect))
+        self = lookupComponent(effect);
+    if (!self) return 0;
+    return self->handleAudioMaster(opcode, index, value, ptr, opt);
+}
+
+// ---------------------------------------------------------------------------
+//  Constructor / destructor
+// ---------------------------------------------------------------------------
+BridgeComponent::BridgeComponent() {
+    for (uint32_t i = 0; i < kMaxParams; ++i) mParamValues[i].store(0.0f, std::memory_order_relaxed);
+    for (uint32_t i = 0; i < kDirtyWords; ++i) mDirty[i].store(0u, std::memory_order_relaxed);
+}
+
+BridgeComponent::~BridgeComponent() {
+    if (mDll || mHelper.shm) {
+        // terminate() normally handles cleanup; guard against host leaks.
+        if (mMonitorStop) SetEvent(mMonitorStop);
+        if (mMonitorThread) {
+            WaitForSingleObject(mMonitorThread, 1000);
+            CloseHandle(mMonitorThread);
+            mMonitorThread = nullptr;
+        }
+        if (mMode == Mode::kHelper) mHelper.stop();
+        if (mMode == Mode::kInProcess) unloadInProcess();
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Monitor thread
+// ---------------------------------------------------------------------------
+DWORD WINAPI BridgeComponent::monitorThreadProc(LPVOID param) {
+    reinterpret_cast<BridgeComponent*>(param)->monitorLoop();
+    return 0;
+}
+
+void BridgeComponent::pushUiNotify(int32_t index, float value, uint8_t kind) {
+    AcquireSRWLockExclusive(&mNotifyLock);
+    if (mNotifyHead - mNotifyTail < kUiNotifyCapacity) {
+        NotifyItem& it = mNotifyQueue[mNotifyHead & kUiNotifyMask];
+        it.index = index;
+        it.value = value;
+        it.kind = kind;
+        ++mNotifyHead;
+    }
+    ReleaseSRWLockExclusive(&mNotifyLock);
+}
+
+void BridgeComponent::drainUiNotify() {
+    NotifyItem items[32];
+    int count = 0;
+    AcquireSRWLockExclusive(&mNotifyLock);
+    while (count < 32 && mNotifyTail != mNotifyHead) {
+        items[count++] = mNotifyQueue[mNotifyTail & kUiNotifyMask];
+        ++mNotifyTail;
+    }
+    ReleaseSRWLockExclusive(&mNotifyLock);
+    for (int i = 0; i < count; ++i) {
+        const NotifyItem& it = items[i];
+        if (it.index < 0 || static_cast<uint32_t>(it.index) >= mNumParams) continue;
+        if (it.kind == 1) {
+            beginEdit(static_cast<ParamID>(it.index));
+        } else if (it.kind == 2) {
+            endEdit(static_cast<ParamID>(it.index));
+        } else if (it.kind == 0) {
+            const float v = clamp01f(it.value);
+            const float prev = mParamValues[it.index].exchange(v, std::memory_order_acq_rel);
+            if (Parameter* p = parameters.getParameter(static_cast<ParamID>(it.index)))
+                p->setNormalized(v);
+            if (std::fabs(prev - v) > 1e-6f) performEdit(static_cast<ParamID>(it.index), v);
+        }
+    }
+}
+
+void BridgeComponent::notifyViewResize(int32_t w, int32_t h) {
+    if (w <= 0 || h <= 0) return;
+    BridgePlugView* v = mActiveView.load(std::memory_order_acquire);
+    if (v) v->requestHostResize(w, h);
+}
+
+void BridgeComponent::monitorLoop() {
+    while (!mTerminating.load(std::memory_order_acquire)) {
+        if (WaitForSingleObject(mMonitorStop, 25) == WAIT_OBJECT_0) break;
+
+        if (mMode == Mode::kHelper && mHelper.shm) {
+            if (!mHelper.checkAlive()) {
+                mFaulted = true;
+            }
+            SharedState& s = *mHelper.shm;
+            ParamChangeSlot p{};
+            while (paramRingPop(s.paramOut, p)) {
+                pushUiNotify(p.index, p.value, 0);
+            }
+            const uint64_t es = load64(s.params.editSeq, std::memory_order_acquire);
+            if (es != mLastEditSeq) {
+                mLastEditSeq = es;
+                const uint32_t st = s.params.editState;
+                const int32_t idx = static_cast<int32_t>(s.params.editIndex);
+                if (st == 1) pushUiNotify(idx, 0, 1);
+                else if (st == 2) pushUiNotify(idx, 0, 2);
+                else if (st == 3) {
+                    // updateDisplay: refresh snapshot values
+                    for (uint32_t i = 0; i < mNumParams && i < kMaxParams; ++i) {
+                        const float v = s.params.values[i];
+                        if (std::fabs(mParamValues[i].load() - v) > 1e-6f)
+                            pushUiNotify(static_cast<int32_t>(i), v, 0);
+                    }
+                }
+            }
+            const uint64_t rs = load64(s.gui.resizeSeq, std::memory_order_acquire);
+            if (rs != mLastResizeSeq && rs != 0) {
+                mLastResizeSeq = rs;
+                notifyViewResize(s.gui.width, s.gui.height);
+            }
+            // helper counted an RT timeout?
+            const uint32_t tc = load32(s.header.timeoutCount, std::memory_order_acquire);
+            if (tc != mLastHelperTimeoutCount) {
+                mLastHelperTimeoutCount = tc;
+                mFaulted = true;
+            }
+        } else if (mMode == Mode::kInProcess) {
+            drainUiNotify();
+            const uint64_t rs = mResizeSeq.load(std::memory_order_acquire);
+            if (rs != mLastResizeSeq && rs != 0) {
+                mLastResizeSeq = rs;
+                notifyViewResize(mResizeW.load(std::memory_order_acquire),
+                                 mResizeH.load(std::memory_order_acquire));
+            }
+        }
+        // drain queued notifications for helper mode too
+        if (mMode == Mode::kHelper) drainUiNotify();
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  in-process audioMaster handling
+// ---------------------------------------------------------------------------
+VstIntPtr BridgeComponent::handleAudioMaster(VstInt32 opcode, VstInt32 index, VstIntPtr value,
+                                             void* ptr, float opt) {
+    switch (opcode) {
+        case vst2::audioMasterAutomate:
+            if (index >= 0 && static_cast<uint32_t>(index) < mNumParams) {
+                const float v = clamp01f(opt);
+                mParamValues[index].store(v, std::memory_order_release);
+                pushUiNotify(index, v, 0);
+            }
+            return 0;
+        case vst2::audioMasterVersion:
+            return 2400;
+        case vst2::audioMasterCurrentId:
+            return mEffect ? static_cast<VstIntPtr>(mEffect->uniqueID) : 0;
+        case vst2::audioMasterIdle:
+            return 0;
+        case vst2::audioMasterGetTime:
+            return reinterpret_cast<VstIntPtr>(&mTimeInfo);
+        case vst2::audioMasterProcessEvents: {
+            if (!ptr) return 0;
+            VstEvents* events = reinterpret_cast<VstEvents*>(ptr);
+            for (VstInt32 i = 0; i < events->numEvents; ++i) {
+                VstEvent* ev = events->events[i];
+                if (!ev || ev->type != vst2::kVstMidiType) continue;
+                const uint32_t idx = mOutMidiCount.load(std::memory_order_relaxed);
+                if (idx < mOutMidi.size()) {
+                    mOutMidi[idx] = *reinterpret_cast<VstMidiEvent*>(ev);
+                    mOutMidiCount.store(idx + 1, std::memory_order_relaxed);
+                }
+            }
+            return 1;
+        }
+        case vst2::audioMasterIOChanged:
+            if (mEffect) {
+                mNumInputs = static_cast<uint32_t>(std::max(0, mEffect->numInputs));
+                mNumOutputs = static_cast<uint32_t>(std::max(0, mEffect->numOutputs));
+                mInitialDelay = static_cast<uint32_t>(std::max(0, mEffect->initialDelay));
+            }
+            mIoChanged.store(true, std::memory_order_release);
+            return 1;
+        case vst2::audioMasterSizeWindow: {
+            const int32_t w = index > 0 ? index : 1;
+            const int32_t h = static_cast<int32_t>(value) > 0 ? static_cast<int32_t>(value) : 1;
+            mResizeW.store(w, std::memory_order_release);
+            mResizeH.store(h, std::memory_order_release);
+            mResizeSeq.fetch_add(1, std::memory_order_acq_rel);
+            return 1;
+        }
+        case vst2::audioMasterGetSampleRate:
+            return static_cast<VstIntPtr>(mSampleRate);
+        case vst2::audioMasterGetBlockSize:
+            return static_cast<VstIntPtr>(mMaxBlockSize);
+        case vst2::audioMasterGetInputLatency:
+        case vst2::audioMasterGetOutputLatency:
+            return 0;
+        case vst2::audioMasterGetCurrentProcessLevel:
+            return vst2::kVstProcessLevelRealtime;
+        case vst2::audioMasterGetAutomationState:
+            return 1;
+        case vst2::audioMasterGetVendorString:
+            if (ptr) std::strncpy(static_cast<char*>(ptr), "JasonPark Bridge", 63);
+            return 1;
+        case vst2::audioMasterGetProductString:
+            if (ptr) std::strncpy(static_cast<char*>(ptr), "JasonPark Bridge", 63);
+            return 1;
+        case vst2::audioMasterGetVendorVersion:
+            return 1000;
+        case vst2::audioMasterCanDo: {
+            const char* what = static_cast<const char*>(ptr);
+            if (!what) return 0;
+            static const char* kYes[] = {"sendVstEvents", "sendVstMidiEvent", "sendVstTimeInfo",
+                                         "receiveVstEvents", "receiveVstMidiEvent", "supplyIdle",
+                                         "sizeWindow", "startStopProcess"};
+            for (const char* s : kYes)
+                if (std::strcmp(what, s) == 0) return 1;
+            return 0;
+        }
+        case vst2::audioMasterGetLanguage:
+            return vst2::kVstLangEnglish;
+        case vst2::audioMasterGetDirectory: {
+            static std::string dir;
+            if (dir.empty()) dir = wideToUtf8(dirnameOf(mDllPathW));
+            return reinterpret_cast<VstIntPtr>(dir.c_str());
+        }
+        case vst2::audioMasterUpdateDisplay:
+            pushUiNotify(0, 0, 3);
+            return 0;
+        case vst2::audioMasterBeginEdit:
+            if (index >= 0) pushUiNotify(index, 0, 1);
+            return 0;
+        case vst2::audioMasterEndEdit:
+            if (index >= 0) pushUiNotify(index, 0, 2);
+            return 0;
+        case vst2::audioMasterNeedIdle:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  In-process loading
+// ---------------------------------------------------------------------------
+bool BridgeComponent::loadInProcess(const BridgeConfig& cfg, std::string& err) {
+    mDllPathW = utf8ToWide(cfg.dllPath);
+    SetDllDirectoryW(dirnameOf(mDllPathW).c_str());
+    mDll = LoadLibraryExW(mDllPathW.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!mDll) {
+        err = "LoadLibrary failed (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    FARPROC procRaw = GetProcAddress(mDll, "VSTPluginMain");
+    if (!procRaw) procRaw = GetProcAddress(mDll, "main");
+    if (!procRaw) {
+        err = "VSTPluginMain / main export not found";
+        return false;
+    }
+    std::memcpy(&mEntry, &procRaw, sizeof(mEntry));
+    tlsSelf = this;
+    mEffect = mEntry(inProcessAudioMaster);
+    tlsSelf = nullptr;
+    if (!mEffect || mEffect->magic != vst2::kEffectMagic || !mEffect->dispatcher) {
+        err = "VSTPluginMain returned an invalid AEffect";
+        mEffect = nullptr;
+        return false;
+    }
+    // register for callbacks not on the audio thread
+    AcquireSRWLockExclusive(&g_effectMapLock);
+    g_effectMap[mEffect] = this;
+    ReleaseSRWLockExclusive(&g_effectMapLock);
+
+    AEffect* e = mEffect;
+    e->dispatcher(e, vst2::effOpen, 0, 0, nullptr, 0.0f);
+
+    mNumParams = e->numParams > 0 ? std::min<uint32_t>(static_cast<uint32_t>(e->numParams), kMaxParams) : 0u;
+    mNumPrograms = static_cast<uint32_t>(std::max(0, e->numPrograms));
+    mNumInputs = static_cast<uint32_t>(std::max(0, e->numInputs));
+    mNumOutputs = static_cast<uint32_t>(std::max(0, e->numOutputs));
+    mInitialDelay = static_cast<uint32_t>(std::max(0, e->initialDelay));
+    mCanDouble = (e->processDoubleReplacing != nullptr) &&
+                 ((e->flags & vst2::effFlagsCanDoubleReplacing) != 0);
+    mUseDouble = cfg.doublePrecision && mCanDouble;
+    mHasEditor = (e->flags & vst2::effFlagsHasEditor) != 0;
+    mIsSynth = (e->flags & vst2::effFlagsIsSynth) != 0 ||
+               e->dispatcher(e, vst2::effGetPlugCategory, 0, 0, nullptr, 0.0f) == vst2::kPlugCategSynth;
+    mProgramChunks = (e->flags & vst2::effFlagsProgramChunks) != 0;
+    int64_t tail = e->dispatcher(e, vst2::effGetTailSize, 0, 0, nullptr, 0.0f);
+    mTailSize = tail > 0 ? static_cast<uint32_t>(tail) : 0u;
+
+    mSampleRate = 48000.0;
+    mMaxBlockSize = 1024;
+    e->dispatcher(e, vst2::effSetSampleRate, 0, 0, nullptr, static_cast<float>(mSampleRate));
+    e->dispatcher(e, vst2::effSetBlockSize, 0, static_cast<VstIntPtr>(mMaxBlockSize), nullptr, 0.0f);
+    if (mUseDouble) e->dispatcher(e, vst2::effSetProcessPrecision, 0, 1, nullptr, 0.0f);
+    e->dispatcher(e, vst2::effMainsChanged, 0, 0, nullptr, 0.0f);
+
+    // param metadata
+    mMeta.resize(mNumParams);
+    for (uint32_t i = 0; i < mNumParams; ++i) {
+        ParamMeta& pm = mMeta[i];
+        char buf[64]{};
+        e->dispatcher(e, vst2::effGetParamName, static_cast<VstInt32>(i), 0, buf, 0.0f);
+        pm.name = buf;
+        std::memset(buf, 0, sizeof(buf));
+        e->dispatcher(e, vst2::effGetParamLabel, static_cast<VstInt32>(i), 0, buf, 0.0f);
+        pm.label = buf;
+        std::memset(buf, 0, sizeof(buf));
+        e->dispatcher(e, vst2::effGetParamDisplay, static_cast<VstInt32>(i), 0, buf, 0.0f);
+        pm.display = buf;
+        vst2::VstParameterProperties props{};
+        if (e->dispatcher(e, vst2::effGetParameterProperties, static_cast<VstInt32>(i), 0, &props, 0.0f) > 0) {
+            pm.propsValid = true;
+            pm.flags = static_cast<uint32_t>(props.flags);
+            pm.minInteger = props.minInteger;
+            pm.maxInteger = props.maxInteger;
+            pm.shortLabel = std::string(props.shortLabel, strnlen(props.shortLabel, sizeof(props.shortLabel)));
+            if (props.flags & vst2::kVstParameterIsSwitch) pm.stepCount = 1;
+            else if (props.flags & vst2::kVstParameterUsesIntegerMinMax)
+                pm.stepCount = std::max(0, props.maxInteger - props.minInteger);
+            else pm.stepCount = 0;
+        }
+        pm.canAutomate = e->dispatcher(e, vst2::effCanBeAutomated, static_cast<VstInt32>(i), 0,
+                                       nullptr, 0.0f) != 0;
+        mParamValues[i].store(clamp01f(e->getParameter(e, static_cast<VstInt32>(i))),
+                              std::memory_order_relaxed);
+    }
+
+    mInMidi.resize(kMidiQueueCapacity);
+    mInEventsBuf.resize(sizeof(vst2::VstInt32) + sizeof(vst2::VstIntPtr) +
+                        sizeof(VstEvent*) * kMidiQueueCapacity);
+    mOutMidi.resize(kMidiQueueCapacity);
+    return true;
+}
+
+void BridgeComponent::unloadInProcess() {
+    if (mEffect) {
+        AcquireSRWLockExclusive(&g_effectMapLock);
+        g_effectMap.erase(mEffect);
+        ReleaseSRWLockExclusive(&g_effectMapLock);
+        mEffect->dispatcher(mEffect, vst2::effClose, 0, 0, nullptr, 0.0f);
+        mEffect = nullptr;
+    }
+    if (mDll) {
+        FreeLibrary(mDll);
+        mDll = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Helper metadata / in-process metadata
+// ---------------------------------------------------------------------------
+void BridgeComponent::loadHelperMetadata() {
+    SharedState& s = *mHelper.shm;
+    mNumParams = std::min<uint32_t>(s.header.numParams, kMaxParams);
+    mNumPrograms = s.header.numPrograms;
+    mNumInputs = s.header.numInputs;
+    mNumOutputs = s.header.numOutputs;
+    mInitialDelay = s.header.initialDelay;
+    mTailSize = s.header.tailSize;
+    mCanDouble = (s.header.status & kStCanDouble) != 0;
+    mUseDouble = s.header.useDouble != 0;
+    mHasEditor = (s.header.status & kStHasEditor) != 0;
+    mIsSynth = (s.header.status & kStIsSynth) != 0;
+    mProgramChunks = (s.header.status & kStProgramChunks) != 0;
+
+    mMeta.resize(mNumParams);
+    std::vector<uint8_t> bulk;
+    int64_t res = 0;
+    int32_t res32 = 0;
+    if (mHelper.call(CallKind::kGetParamMetaAll, 0, 0, 0.0f, nullptr, 0, nullptr, res, res32,
+                     nullptr, &bulk) &&
+        bulk.size() >= static_cast<std::size_t>(mNumParams) * sizeof(ParamMetaRecord)) {
+        const ParamMetaRecord* recs = reinterpret_cast<const ParamMetaRecord*>(bulk.data());
+        for (uint32_t i = 0; i < mNumParams; ++i) {
+            const ParamMetaRecord& r = recs[i];
+            ParamMeta& pm = mMeta[i];
+            pm.name.assign(r.name, strnlen(r.name, sizeof(r.name)));
+            pm.label.assign(r.label, strnlen(r.label, sizeof(r.label)));
+            pm.display.assign(r.display, strnlen(r.display, sizeof(r.display)));
+            pm.shortLabel.assign(r.shortLabel, strnlen(r.shortLabel, sizeof(r.shortLabel)));
+            pm.flags = r.flags;
+            pm.minInteger = r.minInteger;
+            pm.maxInteger = r.maxInteger;
+            pm.stepCount = r.stepCount >= 0 ? r.stepCount : 0;
+            pm.canAutomate = r.canAutomate != 0;
+            pm.propsValid = r.propsValid != 0;
+        }
+    } else {
+        for (uint32_t i = 0; i < mNumParams; ++i) {
+            ParamMeta& pm = mMeta[i];
+            pm.name = "Param " + std::to_string(i + 1);
+            pm.canAutomate = true;
+        }
+    }
+    for (uint32_t i = 0; i < mNumParams; ++i) {
+        mParamValues[i].store(clamp01f(s.params.values[i]), std::memory_order_relaxed);
+    }
+}
+
+void BridgeComponent::loadInProcessMetadata() {
+    // metadata already collected in loadInProcess()
+}
+
+void BridgeComponent::buildParametersFromMeta() {
+    for (uint32_t i = 0; i < mNumParams; ++i) {
+        ParameterInfo pi{};
+        pi.id = static_cast<ParamID>(i);
+        const ParamMeta& pm = i < mMeta.size() ? mMeta[i] : ParamMeta{};
+        std::string name = pm.name.empty() ? ("Param " + std::to_string(i + 1)) : pm.name;
+        copyAnsiToChar16(name, pi.title, 128);
+        copyAnsiToChar16(pm.label, pi.units, 128);
+        std::string shortT = pm.shortLabel.empty() ? name.substr(0, 16) : pm.shortLabel;
+        copyAnsiToChar16(shortT, pi.shortTitle, 128);
+        pi.stepCount = pm.stepCount;
+        pi.defaultNormalizedValue = clamp01f(mParamValues[i].load(std::memory_order_acquire));
+        pi.unitId = kRootUnitId;
+        pi.flags = pm.canAutomate ? ParameterInfo::kCanAutomate : ParameterInfo::kNoFlags;
+        parameters.addParameter(pi);
+    }
+}
+
+std::string BridgeComponent::metaDisplayFor(uint32_t tag) const {
+    if (tag < mMeta.size()) return mMeta[tag].display;
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+//  initialize / terminate
+// ---------------------------------------------------------------------------
+tresult PLUGIN_API BridgeComponent::initialize(FUnknown* context) {
+    tresult res = SingleComponentEffect::initialize(context);
+    if (res != kResultOk) return res;
+
+    ensureModuleConfig();
+    const BridgeConfig& cfg = g_module.cfg;
+
+    mFaulted = false;
+    mReady = false;
+    mLoadError.clear();
+    mMode = Mode::kNone;
+
+    const bool wantX64Helper = (cfg.arch == "x64") && cfg.sandboxX64;
+    const bool inProcess = (cfg.arch == "x64") && !cfg.sandboxX64;
+
+    bool ok = false;
+    std::string err;
+    if (g_module.loaded && inProcess) {
+        ok = loadInProcess(cfg, err);
+        if (ok) {
+            mMode = Mode::kInProcess;
+            mUseHelper = false;
+            loadInProcessMetadata();
+        }
+    } else {
+        // x86, or x64 sandbox requested, or bridge.ini missing (try helper if possible)
+        mHelper.rtTimeoutMs = static_cast<uint32_t>(cfg.rtTimeoutMs > 0 ? cfg.rtTimeoutMs : kDefaultRtTimeoutMs);
+        mHelper.ctrlTimeoutMs =
+            static_cast<uint32_t>(cfg.ctrlTimeoutMs > 0 ? cfg.ctrlTimeoutMs : kDefaultCtrlTimeoutMs);
+        ok = g_module.loaded && mHelper.start(cfg, g_module.moduleDir, wantX64Helper, err);
+        if (ok) {
+            mMode = Mode::kHelper;
+            mUseHelper = true;
+            mLastEditSeq = 0;
+            mLastResizeSeq = 0;
+            mLastHelperTimeoutCount = 0;
+            loadHelperMetadata();
+        } else if (wantX64Helper) {
+            // sandbox helper missing: fall back to direct x64 in-process
+            err.clear();
+            ok = loadInProcess(cfg, err);
+            if (ok) {
+                mMode = Mode::kInProcess;
+                mUseHelper = false;
+                loadInProcessMetadata();
+            }
+        }
+    }
+
+    if (!ok) {
+        mFaulted = true;
+        mLoadError = err.empty() ? "bridge backend unavailable" : err;
+        // Fallback parameter list from bridge.ini so the host can still instantiate
+        mNumParams = static_cast<uint32_t>(std::clamp(cfg.numParams, 0, static_cast<int>(kMaxParams)));
+        mNumInputs = static_cast<uint32_t>(std::clamp(cfg.inputs, 0, 8));
+        mNumOutputs = static_cast<uint32_t>(std::clamp(cfg.outputs, 0, 8));
+        mHasEditor = cfg.hasEditor && cfg.arch == "x64";
+        mMeta.resize(mNumParams);
+        for (uint32_t i = 0; i < mNumParams; ++i) {
+            mMeta[i].name = "Param " + std::to_string(i + 1);
+            mMeta[i].canAutomate = true;
+            mParamValues[i].store(0.0f, std::memory_order_relaxed);
+        }
+    } else {
+        mReady = true;
+    }
+
+    // Buses
+    auto arrangementFor = [](uint32_t ch) -> SpeakerArrangement {
+        switch (ch) {
+            case 1: return SpeakerArr::kMono;
+            case 2: return SpeakerArr::kStereo;
+            case 4: return SpeakerArr::k40Music;
+            case 6: return SpeakerArr::k51;
+            default: {
+                if (ch == 0) return 0;
+                SpeakerArrangement a = 0;
+                for (uint32_t i = 0; i < ch && i < 8; ++i)
+                    a |= static_cast<SpeakerArrangement>(1ULL << (i + 36));  // generic speakers
+                return a ? a : SpeakerArr::kStereo;
+            }
+        }
+    };
+    if (mNumInputs > 0) {
+        addAudioInput(u"Input", arrangementFor(mNumInputs), BusTypes::kMain, BusInfo::kDefaultActive);
+    }
+    if (mNumOutputs > 0) {
+        addAudioOutput(u"Output", arrangementFor(mNumOutputs), BusTypes::kMain, BusInfo::kDefaultActive);
+    }
+    if (mIsSynth) {
+        addEventInput(u"MIDI In", 16, BusTypes::kMain, BusInfo::kDefaultActive);
+        addEventOutput(u"MIDI Out", 16, BusTypes::kMain, BusInfo::kDefaultActive);
+    }
+
+    buildParametersFromMeta();
+
+    mTerminating.store(false, std::memory_order_release);
+    mMonitorStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    mMonitorThread = CreateThread(nullptr, 0, monitorThreadProc, this, 0, nullptr);
+    return kResultOk;
+}
+
+tresult PLUGIN_API BridgeComponent::terminate() {
+    mTerminating.store(true, std::memory_order_release);
+    if (mMonitorStop) SetEvent(mMonitorStop);
+    if (mMonitorThread) {
+        WaitForSingleObject(mMonitorThread, 2000);
+        CloseHandle(mMonitorThread);
+        mMonitorThread = nullptr;
+    }
+    if (mMonitorStop) {
+        CloseHandle(mMonitorStop);
+        mMonitorStop = nullptr;
+    }
+    if (mMode == Mode::kHelper) {
+        mHelper.stop();
+    } else if (mMode == Mode::kInProcess) {
+        unloadInProcess();
+    }
+    mMode = Mode::kNone;
+    mReady = false;
+    mActive = false;
+    return SingleComponentEffect::terminate();
+}
+
+// ---------------------------------------------------------------------------
+//  Backend operations
+// ---------------------------------------------------------------------------
+void BridgeComponent::backendSetSampleRate(double sr) {
+    mSampleRate = sr;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        mHelper.call(CallKind::kSetSampleRate, 0, 0, static_cast<float>(sr), nullptr, 0, nullptr, r, r32,
+                     nullptr, nullptr);
+    } else if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        mEffect->dispatcher(mEffect, vst2::effSetSampleRate, 0, 0, nullptr, static_cast<float>(sr));
+        tlsSelf = nullptr;
+    }
+}
+
+void BridgeComponent::backendSetBlockSize(int32 bs) {
+    mMaxBlockSize = bs;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        mHelper.call(CallKind::kSetBlockSize, 0, bs, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr);
+    } else if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        mEffect->dispatcher(mEffect, vst2::effSetBlockSize, 0, static_cast<VstIntPtr>(bs), nullptr, 0.0f);
+        tlsSelf = nullptr;
+    }
+}
+
+void BridgeComponent::backendSetMainsChanged(bool on) {
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        mHelper.call(CallKind::kMainsChanged, 0, on ? 1 : 0, 0.0f, nullptr, 0, nullptr, r, r32, nullptr,
+                     nullptr);
+    } else if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        mEffect->dispatcher(mEffect, vst2::effMainsChanged, 0, on ? 1 : 0, nullptr, 0.0f);
+        tlsSelf = nullptr;
+    }
+}
+
+bool BridgeComponent::backendSetParam(int32_t index, float v) {
+    if (index < 0 || static_cast<uint32_t>(index) >= mNumParams) return false;
+    v = clamp01f(v);
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        return mHelper.call(CallKind::kSetParam, index, 0, v, nullptr, 0, nullptr, r, r32, nullptr, nullptr);
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        mEffect->setParameter(mEffect, index, v);
+        tlsSelf = nullptr;
+        return true;
+    }
+    return false;
+}
+
+bool BridgeComponent::backendSetParamBulk(const std::vector<float>& vals) {
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        const uint32_t bytes = static_cast<uint32_t>(std::min<std::size_t>(vals.size(), kMaxParams) * sizeof(float));
+        return mHelper.call(CallKind::kSetParamBulk, 0, 0, 0.0f, vals.data(), bytes, nullptr, r, r32,
+                            nullptr, nullptr);
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        const uint32_t n = static_cast<uint32_t>(std::min<std::size_t>(vals.size(), mNumParams));
+        for (uint32_t i = 0; i < n; ++i) mEffect->setParameter(mEffect, static_cast<VstInt32>(i), clamp01f(vals[i]));
+        tlsSelf = nullptr;
+        return true;
+    }
+    return false;
+}
+
+void BridgeComponent::backendRefreshParams(std::vector<float>& out) {
+    out.assign(mNumParams, 0.0f);
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        if (mHelper.call(CallKind::kRefreshParams, 0, 0, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr)) {
+            for (uint32_t i = 0; i < mNumParams; ++i)
+                out[i] = clamp01f(mHelper.shm->params.values[i]);
+        }
+        return;
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        for (uint32_t i = 0; i < mNumParams; ++i)
+            out[i] = clamp01f(mEffect->getParameter(mEffect, static_cast<VstInt32>(i)));
+        tlsSelf = nullptr;
+    }
+}
+
+int32_t BridgeComponent::backendGetProgram() {
+    if (!mReady) return 0;
+    int64_t r = 0;
+    int32_t r32 = 0;
+    if (mMode == Mode::kHelper) {
+        if (mHelper.call(CallKind::kGetProgram, 0, 0, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr))
+            return static_cast<int32_t>(r);
+        return 0;
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        int64_t v = mEffect->dispatcher(mEffect, vst2::effGetProgram, 0, 0, nullptr, 0.0f);
+        tlsSelf = nullptr;
+        return static_cast<int32_t>(v);
+    }
+    return 0;
+}
+
+bool BridgeComponent::backendSetProgram(int32_t prog) {
+    if (!mReady) return false;
+    int64_t r = 0;
+    int32_t r32 = 0;
+    if (mMode == Mode::kHelper) {
+        if (!mHelper.call(CallKind::kSetProgram, 0, prog, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr))
+            return false;
+    } else if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        mEffect->dispatcher(mEffect, vst2::effSetProgram, 0, prog, nullptr, 0.0f);
+        tlsSelf = nullptr;
+    } else {
+        return false;
+    }
+    // refresh local param cache
+    std::vector<float> vals;
+    backendRefreshParams(vals);
+    finishStateUpdate(vals);
+    return true;
+}
+
+std::string BridgeComponent::backendQueryString(CallKind kind, int32_t index) {
+    if (!mReady) return {};
+    std::string reply;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        if (mHelper.call(kind, index, 0, 0.0f, nullptr, 0, nullptr, r, r32, &reply, nullptr))
+            return reply;
+        return {};
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        vst2::VstInt32 op = vst2::effGetEffectName;
+        switch (kind) {
+            case CallKind::kGetVendorString: op = vst2::effGetVendorString; break;
+            case CallKind::kGetProductString: op = vst2::effGetProductString; break;
+            case CallKind::kGetProgramName: op = vst2::effGetProgramName; break;
+            case CallKind::kGetProgramNameIndexed: op = vst2::effGetProgramNameIndexed; break;
+            default: op = vst2::effGetEffectName; break;
+        }
+        char buf[128]{};
+        tlsSelf = this;
+        mEffect->dispatcher(mEffect, op, index, 0, buf, 0.0f);
+        tlsSelf = nullptr;
+        buf[sizeof(buf) - 1] = 0;
+        return buf;
+    }
+    return {};
+}
+
+int64_t BridgeComponent::backendQueryInt(CallKind kind, int32_t index) {
+    if (!mReady) return 0;
+    int64_t r = 0;
+    int32_t r32 = 0;
+    if (mMode == Mode::kHelper) {
+        if (mHelper.call(kind, index, 0, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr)) return r;
+        return 0;
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        vst2::VstInt32 op = vst2::effGetVendorVersion;
+        switch (kind) {
+            case CallKind::kGetVendorVersion: op = vst2::effGetVendorVersion; break;
+            case CallKind::kGetTailSize: op = vst2::effGetTailSize; break;
+            case CallKind::kGetVstVersion: op = vst2::effGetVstVersion; break;
+            case CallKind::kGetPlugCategory: op = vst2::effGetPlugCategory; break;
+            case CallKind::kCanBeAutomated: op = vst2::effCanBeAutomated; break;
+            default: break;
+        }
+        tlsSelf = this;
+        int64_t v = mEffect->dispatcher(mEffect, op, index, 0, nullptr, 0.0f);
+        tlsSelf = nullptr;
+        return v;
+    }
+    return 0;
+}
+
+bool BridgeComponent::backendCanDo(const std::string& what) {
+    if (!mReady) return false;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        if (mHelper.call(CallKind::kCanDo, 0, 0, 0.0f, nullptr, 0, what.c_str(), r, r32, nullptr, nullptr))
+            return r > 0;
+        return false;
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        int64_t v = mEffect->dispatcher(mEffect, vst2::effCanDo, 0, 0,
+                                        const_cast<char*>(what.c_str()), 0.0f);
+        tlsSelf = nullptr;
+        return v > 0;
+    }
+    return false;
+}
+
+bool BridgeComponent::backendString2Param(int32_t index, const std::string& text) {
+    if (!mReady) return false;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        if (mHelper.call(CallKind::kString2Param, index, 0, 0.0f, nullptr, 0, text.c_str(), r, r32, nullptr,
+                         nullptr))
+            return r != 0;
+        return false;
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        int64_t v = mEffect->dispatcher(mEffect, vst2::effString2Parameter, index, 0,
+                                        const_cast<char*>(text.c_str()), 0.0f);
+        tlsSelf = nullptr;
+        return v != 0;
+    }
+    return false;
+}
+
+bool BridgeComponent::backendGetChunk(int32_t index, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!mReady) return false;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        if (!mHelper.call(CallKind::kGetChunk, index, 0, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, &out))
+            return false;
+        return r > 0 && !out.empty();
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        void* ptr = nullptr;
+        tlsSelf = this;
+        int64_t n = mEffect->dispatcher(mEffect, vst2::effGetChunk, index, 0, &ptr, 0.0f);
+        tlsSelf = nullptr;
+        if (n <= 0 || !ptr) return false;
+        const uint32_t bytes = static_cast<uint32_t>(std::min<int64_t>(n, kChunkCapacity));
+        out.resize(bytes);
+        std::memcpy(out.data(), ptr, bytes);
+        return true;
+    }
+    return false;
+}
+
+bool BridgeComponent::backendSetChunk(int32_t index, const std::vector<uint8_t>& data) {
+    if (!mReady) return false;
+    if (data.size() > kChunkCapacity) return false;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        if (!mHelper.call(CallKind::kSetChunk, index, 0, 0.0f, data.data(),
+                          static_cast<uint32_t>(data.size()), nullptr, r, r32, nullptr, nullptr))
+            return false;
+        return true;
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        int64_t v = mEffect->dispatcher(mEffect, vst2::effSetChunk, index,
+                                        static_cast<VstIntPtr>(data.size()),
+                                        const_cast<uint8_t*>(data.data()), 0.0f);
+        tlsSelf = nullptr;
+        return v != 0;
+    }
+    return false;
+}
+
+std::string BridgeComponent::backendGetParamDisplay(int32_t index) {
+    if (!mReady) return {};
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        std::string reply;
+        if (mHelper.call(CallKind::kGetParamDisplay, index, 0, 0.0f, nullptr, 0, nullptr, r, r32, &reply,
+                         nullptr))
+            return reply;
+        return {};
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        char buf[64]{};
+        tlsSelf = this;
+        mEffect->dispatcher(mEffect, vst2::effGetParamDisplay, index, 0, buf, 0.0f);
+        tlsSelf = nullptr;
+        buf[sizeof(buf) - 1] = 0;
+        return buf;
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+//  Editor
+// ---------------------------------------------------------------------------
+bool BridgeComponent::editGetRect(int& w, int& h) {
+    w = 0;
+    h = 0;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        if (mHelper.call(CallKind::kEditGetRect, 0, 0, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr)) {
+            w = r32;
+            h = static_cast<int>(r);
+        }
+        if (w <= 0 || h <= 0) {
+            w = mHelper.shm->gui.width;
+            h = mHelper.shm->gui.height;
+        }
+    } else if (mMode == Mode::kInProcess && mEffect) {
+        void* ptr = nullptr;
+        tlsSelf = this;
+        mEffect->dispatcher(mEffect, vst2::effEditGetRect, 0, 0, &ptr, 0.0f);
+        tlsSelf = nullptr;
+        if (ptr) {
+            const ERect* r = reinterpret_cast<const ERect*>(ptr);
+            w = static_cast<int>(r->right) - static_cast<int>(r->left);
+            h = static_cast<int>(r->bottom) - static_cast<int>(r->top);
+        }
+    }
+    if (w <= 0 || h <= 0) {
+        w = g_module.cfg.editorWidth > 0 ? g_module.cfg.editorWidth : 480;
+        h = g_module.cfg.editorHeight > 0 ? g_module.cfg.editorHeight : 320;
+    }
+    return true;
+}
+
+bool BridgeComponent::editOpen(void* parent) {
+    if (!mReady) return false;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        if (!mHelper.call(CallKind::kEditOpen, 0, static_cast<int64_t>(reinterpret_cast<intptr_t>(parent)),
+                          0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr))
+            return false;
+        return r != 0;
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        int64_t v = mEffect->dispatcher(mEffect, vst2::effEditOpen, 0, 0, parent, 0.0f);
+        tlsSelf = nullptr;
+        return v != 0;
+    }
+    return false;
+}
+
+void BridgeComponent::editClose() {
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        mHelper.call(CallKind::kEditClose, 0, 0, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr);
+    } else if (mMode == Mode::kInProcess && mEffect) {
+        tlsSelf = this;
+        mEffect->dispatcher(mEffect, vst2::effEditClose, 0, 0, nullptr, 0.0f);
+        tlsSelf = nullptr;
+    }
+}
+
+bool BridgeComponent::viewNeedsInitialRect(int& w, int& h) { return editGetRect(w, h); }
+
+bool BridgeComponent::viewAttached(BridgePlugView* view, void* hwnd) {
+    if (!view) return false;
+    if (!mHasEditor || !mReady || mFaulted) return false;
+    int w = 0, h = 0;
+    editGetRect(w, h);
+    view->updateSize(w, h);
+    if (!editOpen(hwnd)) return false;
+    int w2 = 0, h2 = 0;
+    editGetRect(w2, h2);
+    if (w2 > 0 && h2 > 0) {
+        w = w2;
+        h = h2;
+        view->updateSize(w, h);
+    }
+    mActiveView.store(view, std::memory_order_release);
+    if (view->frame()) {
+        ViewRect r{0, 0, w, h};
+        view->frame()->resizeView(view, &r);
+    }
+    return true;
+}
+
+void BridgeComponent::viewRemoved(BridgePlugView* view) {
+    BridgePlugView* expected = view;
+    if (mActiveView.compare_exchange_strong(expected, nullptr)) {
+        editClose();
+    }
+}
+
+// BridgePlugView methods needing BridgeComponent
+tresult PLUGIN_API BridgePlugView::attached(void* parent, FIDString type) {
+    if (!mComp) return kResultFalse;
+    if (!isPlatformTypeSupported(type)) return kResultFalse;
+    if (mAttached) {
+        mComp->viewRemoved(this);
+        mAttached = false;
+    }
+    if (!mComp->viewAttached(this, parent)) return kResultFalse;
+    mAttached = true;
+    return kResultOk;
+}
+
+tresult PLUGIN_API BridgePlugView::removed() {
+    if (mComp && mAttached) {
+        mComp->viewRemoved(this);
+        mAttached = false;
+    }
+    return kResultOk;
+}
+
+// ---------------------------------------------------------------------------
+//  setActive / setupProcessing / canProcessSampleSize
+// ---------------------------------------------------------------------------
+tresult PLUGIN_API BridgeComponent::setActive(TBool state) {
+    if (!mReady || mFaulted) {
+        mActive = state != 0;
+        return kResultOk;
+    }
+    if (state) {
+        // flush local parameter values before processing starts
+        std::vector<float> vals(mNumParams);
+        for (uint32_t i = 0; i < mNumParams; ++i) vals[i] = mParamValues[i].load(std::memory_order_acquire);
+        backendSetParamBulk(vals);
+        backendSetMainsChanged(true);
+        mActive = true;
+    } else {
+        backendSetMainsChanged(false);
+        mActive = false;
+    }
+    return kResultOk;
+}
+
+tresult PLUGIN_API BridgeComponent::setupProcessing(ProcessSetup& newSetup) {
+    if (canProcessSampleSize(newSetup.symbolicSampleSize) != kResultTrue) return kResultFalse;
+    processSetup = newSetup;
+    if (newSetup.maxSamplesPerBlock > 0) {
+        const int32_t mb = std::min<int32_t>(newSetup.maxSamplesPerBlock, static_cast<int32_t>(kMaxBlockSize));
+        backendSetBlockSize(mb);
+    }
+    if (newSetup.sampleRate > 0) backendSetSampleRate(newSetup.sampleRate);
+    return kResultOk;
+}
+
+tresult PLUGIN_API BridgeComponent::canProcessSampleSize(int32 symbolicSampleSize) {
+    if (symbolicSampleSize == kSample32) return kResultTrue;
+    if (symbolicSampleSize == kSample64) return mUseDouble ? kResultTrue : kResultFalse;
+    return kResultFalse;
+}
+
+// ---------------------------------------------------------------------------
+//  Parameters (IEditController)
+// ---------------------------------------------------------------------------
+ParamValue PLUGIN_API BridgeComponent::getParamNormalized(ParamID tag) {
+    if (tag >= mNumParams || tag >= kMaxParams) return 0.0;
+    return static_cast<ParamValue>(mParamValues[tag].load(std::memory_order_acquire));
+}
+
+tresult PLUGIN_API BridgeComponent::setParamNormalized(ParamID tag, ParamValue value) {
+    if (tag >= mNumParams || tag >= kMaxParams) return kInvalidArgument;
+    const float v = clamp01f(static_cast<float>(value));
+    mParamValues[tag].store(v, std::memory_order_release);
+    if (Parameter* p = parameters.getParameter(tag)) p->setNormalized(v);
+    markParamDirty(tag);
+    return kResultOk;
+}
+
+tresult PLUGIN_API BridgeComponent::getParamStringByValue(ParamID tag, ParamValue valueNormalized,
+                                                          String128 string) {
+    if (tag >= mNumParams || !string) return kInvalidArgument;
+    const float cur = mParamValues[tag].load(std::memory_order_acquire);
+    char buf[64]{};
+    if (std::fabs(static_cast<float>(valueNormalized) - cur) <= 0.002f) {
+        const std::string d = metaDisplayFor(tag);
+        if (!d.empty()) {
+            std::strncpy(buf, d.c_str(), sizeof(buf) - 1);
+        }
+    }
+    if (buf[0] == 0) {
+        if (Parameter* p = parameters.getParameter(tag)) {
+            p->toString(valueNormalized, string);
+            return kResultOk;
+        }
+        std::snprintf(buf, sizeof(buf), "%.3f", valueNormalized);
+    }
+    copyAnsiToChar16(buf, string, 128);
+    return kResultOk;
+}
+
+tresult PLUGIN_API BridgeComponent::getParamValueByString(ParamID tag, TChar* string,
+                                                          ParamValue& valueNormalized) {
+    if (tag >= mNumParams || !string) return kInvalidArgument;
+    char ascii[128]{};
+    Steinberg::UString(reinterpret_cast<char16*>(string), 128).toAscii(ascii, sizeof(ascii));
+    if (!backendString2Param(static_cast<int32_t>(tag), ascii)) return kResultFalse;
+    valueNormalized = mParamValues[tag].load(std::memory_order_acquire);
+    return kResultOk;
+}
+
+IPlugView* PLUGIN_API BridgeComponent::createView(FIDString name) {
+    if (name && std::strcmp(name, ViewType::kEditor) != 0) return nullptr;
+    if (!mHasEditor || !mReady || mFaulted) return nullptr;
+    return new BridgePlugView(this);
+}
+
+// ---------------------------------------------------------------------------
+//  State (VST2 chunk / parameter set)
+// ---------------------------------------------------------------------------
+namespace {
+struct StateHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t mode;         // 0 = normalized params, 1 = VST2 program chunk
+    uint32_t numParams;
+    int32_t  program;
+    uint32_t payloadBytes;
+    uint32_t reserved[2];
+};
+constexpr uint32_t kStateMagic = 0x5342504A;  // 'JPBS'
+constexpr uint32_t kStateVersion = 1;
+
+bool readExact(IBStream* s, void* buf, int32 n) {
+    int32 done = 0;
+    while (done < n) {
+        int32 r = 0;
+        tresult tr = s->read(static_cast<char*>(buf) + done, n - done, &r);
+        if ((tr != kResultOk && tr != kResultTrue) || r <= 0) return false;
+        done += r;
+    }
+    return true;
+}
+bool writeAll(IBStream* s, const void* buf, int32 n) {
+    int32 w = 0;
+    tresult tr = s->write(const_cast<void*>(buf), n, &w);
+    return (tr == kResultOk || tr == kResultTrue) && w == n;
+}
+}  // namespace
+
+tresult PLUGIN_API BridgeComponent::getState(IBStream* state) {
+    if (!state) return kInvalidArgument;
+    StateHeader hdr{};
+    hdr.magic = kStateMagic;
+    hdr.version = kStateVersion;
+    hdr.numParams = mNumParams;
+    hdr.program = mReady ? backendGetProgram() : 0;
+
+    std::vector<uint8_t> payload;
+    bool useChunk = false;
+    if (mReady && !mFaulted && mProgramChunks) {
+        if (backendGetChunk(1, payload) && !payload.empty()) useChunk = true;
+        else if (backendGetChunk(0, payload) && !payload.empty()) useChunk = true;
+    }
+    if (useChunk) {
+        hdr.mode = 1;
+    } else {
+        hdr.mode = 0;
+        payload.resize(static_cast<std::size_t>(mNumParams) * sizeof(float));
+        std::vector<float> vals;
+        if (mReady && !mFaulted) {
+            backendRefreshParams(vals);
+        }
+        vals.resize(mNumParams, 0.0f);
+        for (uint32_t i = 0; i < mNumParams; ++i) {
+            const float v = vals[i];
+            std::memcpy(payload.data() + static_cast<std::size_t>(i) * sizeof(float), &v, sizeof(float));
+        }
+    }
+    if (payload.size() > kChunkCapacity) payload.resize(kChunkCapacity);
+    hdr.payloadBytes = static_cast<uint32_t>(payload.size());
+    if (!writeAll(state, &hdr, static_cast<int32>(sizeof(hdr)))) return kResultFalse;
+    if (!payload.empty() && !writeAll(state, payload.data(), static_cast<int32>(payload.size())))
+        return kResultFalse;
+    return kResultOk;
+}
+
+void BridgeComponent::finishStateUpdate(const std::vector<float>& vals) {
+    const uint32_t n = std::min<uint32_t>(mNumParams, static_cast<uint32_t>(vals.size()));
+    for (uint32_t i = 0; i < n; ++i) {
+        const float v = clamp01f(vals[i]);
+        mParamValues[i].store(v, std::memory_order_release);
+        if (Parameter* p = parameters.getParameter(static_cast<ParamID>(i))) p->setNormalized(v);
+    }
+}
+
+tresult PLUGIN_API BridgeComponent::setState(IBStream* state) {
+    if (!state) return kInvalidArgument;
+    StateHeader hdr{};
+    if (!readExact(state, &hdr, static_cast<int32>(sizeof(hdr)))) return kResultFalse;
+    if (hdr.magic != kStateMagic || hdr.version != kStateVersion || hdr.payloadBytes > kChunkCapacity)
+        return kResultFalse;
+    std::vector<uint8_t> payload(hdr.payloadBytes);
+    if (hdr.payloadBytes > 0 && !readExact(state, payload.data(), static_cast<int32>(payload.size())))
+        return kResultFalse;
+    if (!mReady || mFaulted) {
+        // restore local values only
+        if (hdr.mode == 0) {
+            std::vector<float> vals(hdr.payloadBytes / sizeof(float));
+            if (!vals.empty()) std::memcpy(vals.data(), payload.data(), vals.size() * sizeof(float));
+            finishStateUpdate(vals);
+        }
+        return kResultOk;
+    }
+    if (hdr.program >= 0) backendSetProgram(hdr.program);
+    if (hdr.mode == 1) {
+        if (!payload.empty()) backendSetChunk(1, payload);
+    } else {
+        std::vector<float> vals(hdr.payloadBytes / sizeof(float));
+        if (!vals.empty()) std::memcpy(vals.data(), payload.data(), vals.size() * sizeof(float));
+        backendSetParamBulk(vals);
+        finishStateUpdate(vals);
+        return kResultOk;
+    }
+    std::vector<float> vals;
+    backendRefreshParams(vals);
+    finishStateUpdate(vals);
+    return kResultOk;
+}
+
+// ---------------------------------------------------------------------------
+//  Audio processing helpers
+// ---------------------------------------------------------------------------
+void BridgeComponent::applyParamToBackend(int32_t index, float value) {
+    if (index < 0 || static_cast<uint32_t>(index) >= mNumParams) return;
+    const float v = clamp01f(value);
+    mParamValues[index].store(v, std::memory_order_release);
+    if (mMode == Mode::kHelper && mHelper.shm) {
+        ParamChangeSlot p{};
+        p.index = index;
+        p.value = v;
+        p.flags = 0;
+        p.sampleOffset = 0;
+        paramRingPush(mHelper.shm->paramIn, p);
+    } else if (mMode == Mode::kInProcess && mEffect) {
+        mEffect->setParameter(mEffect, index, v);
+    }
+}
+
+void BridgeComponent::drainDirtyParams() {
+    for (uint32_t w = 0; w < kDirtyWords; ++w) {
+        uint32_t bits = mDirty[w].exchange(0u, std::memory_order_acq_rel);
+        while (bits) {
+            const uint32_t bit = countTrailingZeros(bits);
+            const uint32_t idx = w * 32 + bit;
+            bits &= bits - 1;
+            if (idx < mNumParams) {
+                applyParamToBackend(static_cast<int32_t>(idx), mParamValues[idx].load(std::memory_order_acquire));
+            }
+        }
+    }
+}
+
+void BridgeComponent::collectInputParamChanges(IParameterChanges* changes) {
+    if (!changes) return;
+    const int32 count = changes->getParameterCount();
+    for (int32 q = 0; q < count; ++q) {
+        IParamValueQueue* queue = changes->getParameterData(q);
+        if (!queue) continue;
+        const ParamID id = queue->getParameterId();
+        if (id >= mNumParams) continue;
+        const int32 points = queue->getPointCount();
+        if (points <= 0) continue;
+        int32 sampleOffset = 0;
+        ParamValue value = 0.0;
+        queue->getPoint(points - 1, sampleOffset, value);
+        applyParamToBackend(static_cast<int32_t>(id), static_cast<float>(value));
+    }
+}
+
+void BridgeComponent::pushInMidi(uint8_t status, uint8_t d1, uint8_t d2, int32 deltaFrames) {
+    if (mMode == Mode::kHelper && mHelper.shm) {
+        MidiEventSlot slot{};
+        slot.deltaFrames = deltaFrames;
+        slot.type = static_cast<uint32_t>(vst2::kVstMidiType);
+        slot.flags = 0;
+        slot.noteLength = 0;
+        slot.noteOffset = 0;
+        slot.data = static_cast<uint32_t>(status) | (static_cast<uint32_t>(d1) << 8) |
+                    (static_cast<uint32_t>(d2) << 16);
+        slot.detuneVelocity = 0;
+        slot.id = 0;
+        midiRingPush(mHelper.shm->midiIn, slot);
+    } else if (mMode == Mode::kInProcess) {
+        if (mInMidi.size() >= kMidiQueueCapacity) return;
+        VstMidiEvent me{};
+        me.type = vst2::kVstMidiType;
+        me.byteSize = static_cast<vst2::VstInt32>(sizeof(VstMidiEvent));
+        me.deltaFrames = deltaFrames;
+        me.midiData[0] = static_cast<char>(status);
+        me.midiData[1] = static_cast<char>(d1);
+        me.midiData[2] = static_cast<char>(d2);
+        me.midiData[3] = 0;
+        mInMidi.push_back(me);  // capacity reserved at init
+    }
+}
+
+void BridgeComponent::buildMidiFromEvents(IEventList* events) {
+    if (mMode == Mode::kInProcess) mInMidi.clear();
+    if (!events) return;
+    const int32 n = events->getEventCount();
+    for (int32 i = 0; i < n; ++i) {
+        Event ev{};
+        if (events->getEvent(i, ev) != kResultOk) continue;
+        uint8_t bytes[4]{};
+        int len = 0;
+        switch (ev.type) {
+            case Event::kNoteOnEvent: {
+                const int ch = ev.noteOn.channel & 0x0F;
+                int vel = static_cast<int>(std::lround(std::clamp(ev.noteOn.velocity, 0.0f, 1.0f) * 127.0f));
+                vel = std::clamp(vel, 0, 127);
+                bytes[0] = static_cast<uint8_t>(0x90 | ch);
+                bytes[1] = static_cast<uint8_t>(ev.noteOn.pitch & 0x7F);
+                bytes[2] = static_cast<uint8_t>(vel);
+                len = 3;
+                break;
+            }
+            case Event::kNoteOffEvent: {
+                const int ch = ev.noteOff.channel & 0x0F;
+                int vel = static_cast<int>(std::lround(std::clamp(ev.noteOff.velocity, 0.0f, 1.0f) * 127.0f));
+                vel = std::clamp(vel, 0, 127);
+                bytes[0] = static_cast<uint8_t>(0x80 | ch);
+                bytes[1] = static_cast<uint8_t>(ev.noteOff.pitch & 0x7F);
+                bytes[2] = static_cast<uint8_t>(vel);
+                len = 3;
+                break;
+            }
+            case Event::kPolyPressureEvent: {
+                const int ch = ev.polyPressure.channel & 0x0F;
+                int p = static_cast<int>(std::lround(std::clamp(ev.polyPressure.pressure, 0.0f, 1.0f) * 127.0f));
+                bytes[0] = static_cast<uint8_t>(0xA0 | ch);
+                bytes[1] = static_cast<uint8_t>(ev.polyPressure.pitch & 0x7F);
+                bytes[2] = static_cast<uint8_t>(std::clamp(p, 0, 127));
+                len = 3;
+                break;
+            }
+            case Event::kLegacyMIDICCOutEvent: {
+                const int ch = ev.midiCCOut.channel & 0x0F;
+                const int cn = ev.midiCCOut.controlNumber;
+                if (cn < 128) {
+                    bytes[0] = static_cast<uint8_t>(0xB0 | ch);
+                    bytes[1] = static_cast<uint8_t>(cn);
+                    bytes[2] = static_cast<uint8_t>(ev.midiCCOut.value & 0x7F);
+                    len = 3;
+                } else if (cn == 129) {  // kPitchBend
+                    bytes[0] = static_cast<uint8_t>(0xE0 | ch);
+                    bytes[1] = static_cast<uint8_t>(ev.midiCCOut.value & 0x7F);
+                    bytes[2] = static_cast<uint8_t>(ev.midiCCOut.value2 & 0x7F);
+                    len = 3;
+                } else if (cn == 128) {  // kAfterTouch
+                    bytes[0] = static_cast<uint8_t>(0xD0 | ch);
+                    bytes[1] = static_cast<uint8_t>(ev.midiCCOut.value & 0x7F);
+                    len = 2;
+                }
+                break;
+            }
+            default:
+                continue;
+        }
+        if (len >= 2) pushInMidi(bytes[0], bytes[1], len >= 3 ? bytes[2] : 0, ev.sampleOffset);
+    }
+}
+
+void BridgeComponent::fillTimeSnapshot(ProcessContext* pc) {
+    VstTimeInfo ti{};
+    ti.sampleRate = mSampleRate > 0 ? mSampleRate : 48000.0;
+    if (mSampleRate <= 0) ti.sampleRate = 48000.0;
+    ti.tempo = 120.0;
+    if (pc) {
+        ti.samplePos = static_cast<double>(pc->projectTimeSamples);
+        if (pc->sampleRate > 0) ti.sampleRate = pc->sampleRate;
+        ti.nanoSeconds = static_cast<double>(pc->systemTime);
+        ti.ppqPos = pc->projectTimeMusic;
+        ti.tempo = pc->tempo;
+        ti.barStartPos = pc->barPositionMusic;
+        ti.cycleStartPos = pc->cycleStartMusic;
+        ti.cycleEndPos = pc->cycleEndMusic;
+        ti.timeSigNumerator = pc->timeSigNumerator;
+        ti.timeSigDenominator = pc->timeSigDenominator;
+        ti.smpteOffset = pc->smpteOffsetSubframes;
+        const int fps = pc->frameRate.framesPerSecond;
+        ti.smpteFrameRate = fps == 24 ? 0 : fps == 25 ? 1 : fps == 30 ? 3 : fps == 60 ? 13 : 3;
+        ti.samplesToNextClock = pc->samplesToNextClock;
+        int32 f = 0;
+        if (pc->state & ProcessContext::kPlaying) f |= vst2::kVstTransportPlaying;
+        if (pc->state & ProcessContext::kCycleActive) f |= vst2::kVstTransportCycleActive;
+        if (pc->state & ProcessContext::kRecording) f |= vst2::kVstTransportRecording;
+        if (pc->state & ProcessContext::kSystemTimeValid) f |= vst2::kVstNanosValid;
+        if (pc->state & ProcessContext::kProjectTimeMusicValid) f |= vst2::kVstPpqPosValid;
+        if (pc->state & ProcessContext::kTempoValid) f |= vst2::kVstTempoValid;
+        if (pc->state & ProcessContext::kBarPositionValid) f |= vst2::kVstBarsValid;
+        if (pc->state & ProcessContext::kCycleValid) f |= vst2::kVstCyclePosValid;
+        if (pc->state & ProcessContext::kTimeSigValid) f |= vst2::kVstTimeSigValid;
+        if (pc->state & ProcessContext::kSmpteValid) f |= vst2::kVstSmpteValid;
+        if (pc->state & ProcessContext::kClockValid) f |= vst2::kVstClockValid;
+        ti.flags = f;
+    }
+    if (mMode == Mode::kHelper && mHelper.shm) {
+        std::memcpy(&mHelper.shm->time, &ti, sizeof(VstTimeInfo));
+    } else {
+        mTimeInfo = ti;
+    }
+}
+
+void BridgeComponent::appendMidiOut(IEventList* out, const VstMidiEvent& me) {
+    if (!out) return;
+    const unsigned char b0 = static_cast<unsigned char>(me.midiData[0]);
+    const unsigned char status = b0 & 0xF0;
+    const int ch = b0 & 0x0F;
+    const int d1 = static_cast<unsigned char>(me.midiData[1]) & 0x7F;
+    const int d2 = static_cast<unsigned char>(me.midiData[2]) & 0x7F;
+    Event ev{};
+    ev.busIndex = 0;
+    ev.sampleOffset = me.deltaFrames;
+    ev.ppqPosition = 0;
+    ev.flags = 0;
+    if (status == 0x90 && d2 > 0) {
+        ev.type = Event::kNoteOnEvent;
+        ev.noteOn.channel = static_cast<int16>(ch);
+        ev.noteOn.pitch = static_cast<int16>(d1);
+        ev.noteOn.velocity = static_cast<float>(d2) / 127.0f;
+        ev.noteOn.length = me.noteLength > 0 ? me.noteLength : 0;
+        ev.noteOn.noteId = -1;
+        ev.noteOn.tuning = 0.0f;
+    } else if (status == 0x90 || status == 0x80) {
+        ev.type = Event::kNoteOffEvent;
+        ev.noteOff.channel = static_cast<int16>(ch);
+        ev.noteOff.pitch = static_cast<int16>(d1);
+        ev.noteOff.velocity = static_cast<float>(d2) / 127.0f;
+        ev.noteOff.noteId = -1;
+        ev.noteOff.tuning = 0.0f;
+    } else if (status == 0xB0) {
+        ev.type = Event::kLegacyMIDICCOutEvent;
+        ev.midiCCOut.controlNumber = static_cast<uint8>(d1);
+        ev.midiCCOut.channel = static_cast<int8>(ch);
+        ev.midiCCOut.value = static_cast<int8>(d2);
+        ev.midiCCOut.value2 = 0;
+    } else if (status == 0xE0) {
+        ev.type = Event::kLegacyMIDICCOutEvent;
+        ev.midiCCOut.controlNumber = 129;  // kPitchBend
+        ev.midiCCOut.channel = static_cast<int8>(ch);
+        ev.midiCCOut.value = static_cast<int8>(d1);
+        ev.midiCCOut.value2 = static_cast<int8>(d2);
+    } else if (status == 0xD0) {
+        ev.type = Event::kLegacyMIDICCOutEvent;
+        ev.midiCCOut.controlNumber = 128;  // kAfterTouch
+        ev.midiCCOut.channel = static_cast<int8>(ch);
+        ev.midiCCOut.value = static_cast<int8>(d1);
+        ev.midiCCOut.value2 = 0;
+    } else {
+        return;
+    }
+    out->addEvent(ev);
+}
+
+bool BridgeComponent::backendProcessHelper(ProcessData& data, bool useDouble, int32 n) {
+    SharedState& s = *mHelper.shm;
+    // double check liveness cheaply every call (WaitForSingleObject is fast)
+    if (!mHelper.checkAlive()) {
+        mFaulted = true;
+        return false;
+    }
+    const uint32_t ins = std::min<uint32_t>(mNumInputs, kMaxChannels);
+    const uint32_t outs = std::min<uint32_t>(mNumOutputs, kMaxChannels);
+    AudioBuffers& ab = s.audioBufs;
+    const bool haveInputBus = data.numInputs > 0 && data.inputs && data.inputs[0].numChannels > 0;
+    const bool haveOutputBus = data.numOutputs > 0 && data.outputs && data.outputs[0].numChannels > 0;
+
+    if (useDouble) {
+        for (uint32_t ch = 0; ch < kMaxChannels; ++ch) {
+            double* dst = ab.inD[ch];
+            if (haveInputBus && static_cast<int32>(ch) < data.inputs[0].numChannels &&
+                data.inputs[0].channelBuffers64 &&
+                data.inputs[0].channelBuffers64[ch] != nullptr) {
+                std::memcpy(dst, data.inputs[0].channelBuffers64[ch], sizeof(double) * n);
+            } else if (ch < ins) {
+                std::memset(dst, 0, sizeof(double) * n);
+            }
+        }
+    } else {
+        for (uint32_t ch = 0; ch < kMaxChannels; ++ch) {
+            float* dst = ab.inF[ch];
+            if (haveInputBus && static_cast<int32>(ch) < data.inputs[0].numChannels &&
+                data.inputs[0].channelBuffers32 &&
+                data.inputs[0].channelBuffers32[ch] != nullptr) {
+                std::memcpy(dst, data.inputs[0].channelBuffers32[ch], sizeof(float) * n);
+            } else if (ch < ins) {
+                std::memset(dst, 0, sizeof(float) * n);
+            }
+        }
+    }
+
+    uint32_t flags = 0;
+    if (useDouble) flags |= kAudioDouble;
+    if (data.inputs==nullptr || data.numInputs == 0) flags |= kAudioSilentInput;
+    const uint64_t seq = beginAudioBlock(s, static_cast<uint32_t>(n), flags);
+    SetEvent(mHelper.audioReq);
+
+    const ULONGLONG deadline = GetTickCount64() + mHelper.rtTimeoutMs;
+    bool done = false;
+    for (;;) {
+        if (isAudioBlockDone(s, seq)) {
+            done = true;
+            break;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        const DWORD waitMs = static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, mHelper.rtTimeoutMs));
+        DWORD w = WaitForSingleObject(mHelper.audioAck, waitMs);
+        if (w == WAIT_TIMEOUT) break;
+    }
+    if (!done && isAudioBlockDone(s, seq)) done = true;
+    if (!done) {
+        recordAudioTimeout(s);
+        mLastHelperTimeoutCount = load32(s.header.timeoutCount, std::memory_order_acquire);
+        mFaulted = true;
+        mHelper.lastError = "real-time processing timed out";
+        return false;
+    }
+    const uint32_t status = completeAudioBlock(s, seq);
+    if (status != kAudioOk) {
+        mFaulted = true;
+        mHelper.faulted.store(true, std::memory_order_release);
+        if (status == kAudioCrashed) mHelper.crashed.store(true, std::memory_order_release);
+        mHelper.lastError = (status == kAudioCrashed) ? "plug-in crashed during processing"
+                                                        : "plug-in processing error";
+        return false;
+    }
+
+    if (haveOutputBus) {
+        if (useDouble) {
+            for (int ch = 0; ch < data.outputs[0].numChannels && ch < static_cast<int>(kMaxChannels); ++ch) {
+                double* dst = data.outputs[0].channelBuffers64 ? data.outputs[0].channelBuffers64[ch] : nullptr;
+                if (!dst) continue;
+                if (ch < static_cast<int>(outs)) std::memcpy(dst, ab.outD[ch], sizeof(double) * n);
+                else std::memset(dst, 0, sizeof(double) * n);
+            }
+        } else {
+            for (int ch = 0; ch < data.outputs[0].numChannels && ch < static_cast<int>(kMaxChannels); ++ch) {
+                float* dst = data.outputs[0].channelBuffers32 ? data.outputs[0].channelBuffers32[ch] : nullptr;
+                if (!dst) continue;
+                if (ch < static_cast<int>(outs)) std::memcpy(dst, ab.outF[ch], sizeof(float) * n);
+                else std::memset(dst, 0, sizeof(float) * n);
+            }
+        }
+    }
+
+    // plugin -> host MIDI out
+    MidiEventSlot slot{};
+    while (midiRingPop(s.midiOut, slot)) {
+        if (data.outputEvents) {
+            VstMidiEvent me{};
+            me.type = vst2::kVstMidiType;
+            me.deltaFrames = slot.deltaFrames;
+            me.flags = static_cast<vst2::VstInt32>(slot.flags);
+            me.noteLength = slot.noteLength;
+            me.noteOffset = slot.noteOffset;
+            for (int b = 0; b < 4; ++b) me.midiData[b] = static_cast<char>((slot.data >> (b * 8)) & 0xFF);
+            appendMidiOut(data.outputEvents, me);
+        }
+    }
+    return true;
+}
+
+bool BridgeComponent::backendProcessInProcess(ProcessData& data, bool useDouble, int32 n) {
+    AEffect* e = mEffect;
+    if (!e) return false;
+
+    const uint32_t outs = std::min<uint32_t>(mNumOutputs, kMaxChannels);
+    const bool haveInputBus = data.numInputs > 0 && data.inputs && data.inputs[0].numChannels > 0;
+    const bool haveOutputBus = data.numOutputs > 0 && data.outputs && data.outputs[0].numChannels > 0;
+
+    float* inPtrsF[kMaxChannels]{};
+    float* outPtrsF[kMaxChannels]{};
+    double* inPtrsD[kMaxChannels]{};
+    double* outPtrsD[kMaxChannels]{};
+    // scratch buffers reused across calls (allocated lazily once)
+    thread_local std::vector<float> zeroF;
+    thread_local std::vector<double> zeroD;
+    thread_local std::vector<float> sinkF;
+    thread_local std::vector<double> sinkD;
+    if (zeroF.size() < static_cast<std::size_t>(n)) zeroF.assign(kMaxBlockSize, 0.0f);
+    if (zeroD.size() < static_cast<std::size_t>(n)) zeroD.assign(kMaxBlockSize, 0.0);
+    if (sinkF.size() < static_cast<std::size_t>(n)) sinkF.assign(kMaxBlockSize, 0.0f);
+    if (sinkD.size() < static_cast<std::size_t>(n)) sinkD.assign(kMaxBlockSize, 0.0);
+
+    auto inBufF = [&](uint32_t ch) -> float* {
+        if (haveInputBus && static_cast<int>(ch) < data.inputs[0].numChannels && data.inputs[0].channelBuffers32 &&
+            data.inputs[0].channelBuffers32[ch])
+            return data.inputs[0].channelBuffers32[ch];
+        return zeroF.data();
+    };
+    auto outBufF = [&](uint32_t ch) -> float* {
+        if (haveOutputBus && static_cast<int>(ch) < data.outputs[0].numChannels &&
+            data.outputs[0].channelBuffers32 && data.outputs[0].channelBuffers32[ch])
+            return data.outputs[0].channelBuffers32[ch];
+        return sinkF.data();
+    };
+    auto inBufD = [&](uint32_t ch) -> double* {
+        if (haveInputBus && static_cast<int>(ch) < data.inputs[0].numChannels && data.inputs[0].channelBuffers64 &&
+            data.inputs[0].channelBuffers64[ch])
+            return data.inputs[0].channelBuffers64[ch];
+        return zeroD.data();
+    };
+    auto outBufD = [&](uint32_t ch) -> double* {
+        if (haveOutputBus && static_cast<int>(ch) < data.outputs[0].numChannels &&
+            data.outputs[0].channelBuffers64 && data.outputs[0].channelBuffers64[ch])
+            return data.outputs[0].channelBuffers64[ch];
+        return sinkD.data();
+    };
+
+    for (uint32_t ch = 0; ch < kMaxChannels; ++ch) {
+        inPtrsF[ch] = inBufF(ch);
+        outPtrsF[ch] = outBufF(ch);
+        inPtrsD[ch] = inBufD(ch);
+        outPtrsD[ch] = outBufD(ch);
+    }
+    // zero host output channels beyond the plug-in's output count
+    if (haveOutputBus) {
+        if (useDouble) {
+            for (int ch = static_cast<int>(outs); ch < data.outputs[0].numChannels &&
+                                                   ch < static_cast<int>(kMaxChannels);
+                 ++ch) {
+                if (data.outputs[0].channelBuffers64 && data.outputs[0].channelBuffers64[ch])
+                    std::memset(data.outputs[0].channelBuffers64[ch], 0, sizeof(double) * n);
+            }
+        } else {
+            for (int ch = static_cast<int>(outs); ch < data.outputs[0].numChannels &&
+                                                   ch < static_cast<int>(kMaxChannels);
+                 ++ch) {
+                if (data.outputs[0].channelBuffers32 && data.outputs[0].channelBuffers32[ch])
+                    std::memset(data.outputs[0].channelBuffers32[ch], 0, sizeof(float) * n);
+            }
+        }
+    }
+
+    mOutMidiCount.store(0, std::memory_order_relaxed);
+    tlsSelf = this;
+
+    // MIDI input
+    if (!mInMidi.empty() && mInEventsBuf.size() >=
+                                  sizeof(vst2::VstInt32) + sizeof(vst2::VstIntPtr) +
+                                      sizeof(VstEvent*) * kMidiQueueCapacity) {
+        VstEvents* evs = reinterpret_cast<VstEvents*>(mInEventsBuf.data());
+        evs->numEvents = static_cast<vst2::VstInt32>(mInMidi.size());
+        evs->reserved = 0;
+        VstEvent** ptrArr = reinterpret_cast<VstEvent**>(mInEventsBuf.data() + sizeof(vst2::VstInt32) +
+                                                           sizeof(vst2::VstIntPtr));
+        for (std::size_t i = 0; i < mInMidi.size(); ++i) ptrArr[i] = reinterpret_cast<VstEvent*>(&mInMidi[i]);
+        e->dispatcher(e, vst2::effProcessEvents, 0, 0, evs, 0.0f);
+    }
+
+    if (useDouble && e->processDoubleReplacing) {
+        e->processDoubleReplacing(e, inPtrsD, outPtrsD, n);
+    } else if (e->processReplacing) {
+        e->processReplacing(e, inPtrsF, outPtrsF, n);
+    } else if (e->process) {
+        for (uint32_t ch = 0; ch < outs; ++ch) std::memset(outBufF(ch), 0, sizeof(float) * n);
+        e->process(e, inPtrsF, outPtrsF, n);
+    } else {
+        for (uint32_t ch = 0; ch < outs; ++ch) std::memset(outBufF(ch), 0, sizeof(float) * n);
+    }
+
+    // MIDI out collected by the callback
+    const uint32_t outCount = mOutMidiCount.load(std::memory_order_relaxed);
+    if (data.outputEvents) {
+        for (uint32_t i = 0; i < outCount && i < mOutMidi.size(); ++i) appendMidiOut(data.outputEvents, mOutMidi[i]);
+    }
+    tlsSelf = nullptr;
+    return true;
+}
+
+bool BridgeComponent::backendProcess(ProcessData& data, bool useDouble, int32 n) {
+    if (mMode == Mode::kHelper) return backendProcessHelper(data, useDouble, n);
+    if (mMode == Mode::kInProcess) return backendProcessInProcess(data, useDouble, n);
+    return false;
+}
+
+static void silenceVst3Outputs(ProcessData& data) {
+    if (!data.outputs) return;
+    for (int b = 0; b < data.numOutputs; ++b) {
+        AudioBusBuffers& bus = data.outputs[b];
+        if (data.symbolicSampleSize == kSample64) {
+            if (!bus.channelBuffers64) continue;
+            for (int ch = 0; ch < bus.numChannels; ++ch)
+                if (bus.channelBuffers64[ch])
+                    std::memset(bus.channelBuffers64[ch], 0, sizeof(double) * static_cast<std::size_t>(data.numSamples));
+        } else {
+            if (!bus.channelBuffers32) continue;
+            for (int ch = 0; ch < bus.numChannels; ++ch)
+                if (bus.channelBuffers32[ch])
+                    std::memset(bus.channelBuffers32[ch], 0, sizeof(float) * static_cast<std::size_t>(data.numSamples));
+        }
+    }
+}
+
+tresult PLUGIN_API BridgeComponent::process(ProcessData& data) {
+    const int32 n = std::min<int32>(data.numSamples, static_cast<int32>(kMaxBlockSize));
+    if (mFaulted || !mReady || n <= 0) {
+        silenceVst3Outputs(data);
+        return kResultOk;
+    }
+    const bool useDouble = (data.symbolicSampleSize == kSample64);
+    if (useDouble && !mUseDouble) {
+        silenceVst3Outputs(data);
+        return kResultOk;
+    }
+
+    tlsSelf = (mMode == Mode::kInProcess) ? this : nullptr;
+    drainDirtyParams();
+    collectInputParamChanges(data.inputParameterChanges);
+    fillTimeSnapshot(data.processContext);
+    buildMidiFromEvents(data.inputEvents);
+
+    const bool ok = backendProcess(data, useDouble, n);
+    tlsSelf = nullptr;
+    if (!ok) {
+        silenceVst3Outputs(data);
+        if (mMode == Mode::kHelper && mHelper.shm) {
+            // drop any queued MIDI/param leftovers
+            midiRingClear(mHelper.shm->midiIn);
+        }
+    }
+    return kResultOk;
+}
+
+// ---------------------------------------------------------------------------
+//  Factory / module entry
+// ---------------------------------------------------------------------------
+static CPluginFactory* g_factory = nullptr;
+
+extern "C" SMTG_EXPORT_SYMBOL IPluginFactory* PLUGIN_API GetPluginFactory() {
+    if (g_factory) {
+        g_factory->addRef();
+        return g_factory;
+    }
+    ensureModuleConfig();
+    const ModuleConfig& m = g_module;
+
+    PFactoryInfo info(m.loaded ? m.cfg.vendor.c_str() : "JasonPark Audio",
+                      "https://github.com/realjasonpark-star", "", PFactoryInfo::kUnicode);
+    g_factory = new CPluginFactory(info);
+
+    char16 name16[PClassInfo::kNameSize]{};
+    char16 vendor16[PClassInfoW::kVendorSize]{};
+    char16 version16[PClassInfoW::kVersionSize]{};
+    char16 sdk16[PClassInfoW::kVersionSize]{};
+    copyUtf8ToChar16(m.cfg.name.empty() ? "JasonPark Bridge" : m.cfg.name, name16, PClassInfo::kNameSize);
+    copyUtf8ToChar16(m.cfg.vendor.empty() ? "JasonPark Audio" : m.cfg.vendor, vendor16, PClassInfoW::kVendorSize);
+    copyUtf8ToChar16(m.cfg.version.empty() ? "1.0.0" : m.cfg.version, version16, PClassInfoW::kVersionSize);
+    copyUtf8ToChar16(kVstVersionString, sdk16, PClassInfoW::kVersionSize);
+
+    std::string subCats = m.cfg.category.empty() ? std::string("Fx") : m.cfg.category;
+    for (char& c : subCats) {
+        if (c == '|') c = '|';  // VST3 subCategories use '|' as separator
+    }
+
+    PClassInfoW ci{};
+    std::memcpy(ci.cid, m.uid.b, 16);
+    ci.cardinality = PClassInfo::kManyInstances;
+    std::strncpy(ci.category, kVstAudioEffectClass, PClassInfo::kCategorySize - 1);
+    for (int i = 0; i < PClassInfo::kNameSize; ++i) ci.name[i] = name16[i];
+    ci.classFlags = 0;  // single-component plug-in (non-distributable)
+    std::strncpy(ci.subCategories, subCats.c_str(), PClassInfoW::kSubCategoriesSize - 1);
+    for (int i = 0; i < PClassInfoW::kVendorSize; ++i) ci.vendor[i] = vendor16[i];
+    for (int i = 0; i < PClassInfoW::kVersionSize; ++i) {
+        ci.version[i] = version16[i];
+        ci.sdkVersion[i] = sdk16[i];
+    }
+    g_factory->registerClass(&ci, &BridgeComponent::createInstance, nullptr);
+    return g_factory;
+}
+
+}  // namespace jpb::wrapper
+
+extern "C" {
+SMTG_EXPORT_SYMBOL Steinberg::IPluginFactory* PLUGIN_API GetPluginFactory();
+SMTG_EXPORT_SYMBOL bool InitDll();
+SMTG_EXPORT_SYMBOL bool ExitDll();
+
+SMTG_EXPORT_SYMBOL bool InitDll() { return true; }
+SMTG_EXPORT_SYMBOL bool ExitDll() { return true; }
+}

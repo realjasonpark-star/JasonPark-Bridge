@@ -1,0 +1,1914 @@
+// ============================================================================
+//  JasonPark Bridge - HelperCore.h
+//  Windows helper process implementation (compiled for Win32 x86 as
+//  JasonParkBridgeHelper32.exe and for Win64 as JasonParkBridgeProbe64.exe).
+//
+//  Modes
+//    --probe --dll <path> [--timeout ms]
+//        Loads a VST2 DLL in this isolated process, reads metadata safely and
+//        prints a single-line JSON object to stdout.
+//    --shm <name> --req <ev> --ack <ev> --dll <path> --parent-pid <pid>
+//        Bridges one VST2 plug-in for the 64-bit VST3 wrapper over the
+//        BridgeProtocol.h shared memory + Win32 events.
+//
+//  Threads
+//    control : dispatcher RPCs (engine of the main thread), parent watchdog
+//    audio   : RT audio processing (lock-free, zero allocation in the loop)
+//    gui     : effEditOpen / effEditIdle / effEditClose + message pump
+// ============================================================================
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#  define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#include <objbase.h>
+
+#include "BridgeConfig.h"
+#include "BridgeProtocol.h"
+#include "Fuid.h"
+#include "JsonUtil.h"
+#include "ModuleInfo.h"
+#include "SehGuard.h"
+#include "Vst2Abi.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace jpb::helper {
+
+using namespace jpb::vst2;
+
+// ---------------------------------------------------------------------------
+//  String conversion helpers
+// ---------------------------------------------------------------------------
+inline std::string wideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0,
+                                nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), n, nullptr,
+                        nullptr);
+    return out;
+}
+
+inline std::string wideToAnsi(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_ACP, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0,
+                                nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_ACP, 0, w.c_str(), static_cast<int>(w.size()), out.data(), n, nullptr,
+                        nullptr);
+    return out;
+}
+
+inline std::string ansiToUtf8(const char* s) {
+    if (!s || !*s) return {};
+    int wn = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+    if (wn <= 0) return std::string(s);
+    std::wstring w(static_cast<std::size_t>(wn), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s, -1, w.data(), wn);
+    if (!w.empty() && w.back() == L'\0') w.pop_back();
+    std::string u = wideToUtf8(w);
+    return u.empty() ? std::string(s) : u;
+}
+
+inline std::string fileStemUtf8(const std::wstring& path) {
+    std::size_t slash = path.find_last_of(L"\\/");
+    std::wstring name = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+    std::size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) name.erase(dot);
+    return wideToUtf8(name);
+}
+
+inline std::wstring directoryOf(const std::wstring& path) {
+    std::size_t slash = path.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? std::wstring(L".") : path.substr(0, slash);
+}
+
+inline float clamp01(float v) {
+    if (std::isnan(v)) return 0.0f;
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+inline void copyCstr(char* dst, std::size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    std::size_t i = 0;
+    if (src) {
+        for (; i + 1 < cap && src[i]; ++i) dst[i] = src[i];
+    }
+    dst[i] = 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Helper context (one plug-in instance per helper process)
+// ---------------------------------------------------------------------------
+struct HelperContext {
+    SharedState* shm = nullptr;
+    HANDLE shmMapping = nullptr;
+    HANDLE chunkMapping = nullptr;
+    uint8_t* chunk = nullptr;
+
+    HANDLE reqEvent = nullptr;
+    HANDLE ackEvent = nullptr;
+    HANDLE audioReqEvent = nullptr;
+    HANDLE audioAckEvent = nullptr;
+    HANDLE guiReqEvent = nullptr;
+    HANDLE parentProcess = nullptr;
+    HANDLE stopEvent = nullptr;
+    HANDLE guiWakeEvent = nullptr;
+    HANDLE guiDoneEvent = nullptr;
+    HANDLE audioStopEvent = nullptr;
+
+    HANDLE audioThread = nullptr;
+    HANDLE guiThread = nullptr;
+    HANDLE controlThread = nullptr;  // unused (control runs on main thread)
+
+    HMODULE pluginModule = nullptr;
+    AEffect* effect = nullptr;
+    VstPluginMainProc entry = nullptr;
+
+    std::wstring dllPath;
+    std::string dllDirAnsi;
+
+    std::atomic<int> guiCommand{0};  // 0 none, 1 open, 2 close, 3 idle, 4 quit
+    HWND guiParentHwnd = nullptr;
+    std::atomic<uint32_t> guiResult{0};
+    std::atomic<int32_t> guiRectTop{0};
+    std::atomic<int32_t> guiRectLeft{0};
+    std::atomic<int32_t> guiRectBottom{0};
+    std::atomic<int32_t> guiRectRight{0};
+    std::atomic<bool> editorOpen{false};
+    std::atomic<bool> pluginDead{false};
+    std::atomic<bool> shutdown{false};
+
+    uint64_t lastCallSeq = 0;
+    uint32_t numParams = 0;
+    bool canDouble = false;
+    bool canReplacing = false;
+    bool useDouble = false;
+    bool hasEditor = false;
+    bool isSynth = false;
+    bool probeMode = false;
+    std::string lastError;
+};
+
+static HelperContext* g_ctx = nullptr;
+
+constexpr int kGuiCmdOpen = 1;
+constexpr int kGuiCmdClose = 2;
+constexpr int kGuiCmdIdle = 3;
+constexpr int kGuiCmdQuit = 4;
+
+// ---------------------------------------------------------------------------
+//  audioMaster callback (helper side)
+// ---------------------------------------------------------------------------
+inline bool canDoSupported(const char* what) {
+    if (!what) return false;
+    static const char* kYes[] = {
+        "sendVstEvents", "sendVstMidiEvent", "sendVstTimeInfo", "receiveVstEvents",
+        "receiveVstMidiEvent", "supplyIdle", "sizeWindow", "startStopProcess",
+        "shellCategory", "openFileSelector"
+    };
+    for (const char* s : kYes)
+        if (std::strcmp(what, s) == 0) return true;
+    return false;
+}
+
+inline void refreshParamSnapshot(HelperContext& ctx) {
+    if (!ctx.effect || !ctx.shm) return;
+    uint32_t n = ctx.numParams;
+    for (uint32_t i = 0; i < n; ++i) {
+        float v = clamp01(ctx.effect->getParameter(ctx.effect, static_cast<VstInt32>(i)));
+        ctx.shm->params.values[i] = v;
+    }
+    fetchAdd64(ctx.shm->params.version, 1, std::memory_order_acq_rel);
+}
+
+inline VstIntPtr JPB_VST_CALLBACK audioMasterProc(AEffect* effect, VstInt32 opcode, VstInt32 index,
+                                                  VstIntPtr value, void* ptr, float opt) {
+    HelperContext* ctx = g_ctx;
+    if (!ctx || !ctx->shm) return 0;
+    SharedState& s = *ctx->shm;
+
+    switch (opcode) {
+        case audioMasterAutomate: {
+            if (index >= 0 && static_cast<uint32_t>(index) < kMaxParams) {
+                s.params.values[index] = clamp01(opt);
+                fetchAdd64(s.params.version, 1, std::memory_order_acq_rel);
+                ParamChangeSlot p{};
+                p.index = index;
+                p.value = clamp01(opt);
+                p.flags = 0;
+                p.sampleOffset = 0;
+                paramRingPush(s.paramOut, p);
+                fetchOr32(s.header.status, kStParamUpdated, std::memory_order_acq_rel);
+            }
+            return 0;
+        }
+        case audioMasterVersion:
+            return 2400;
+        case audioMasterCurrentId:
+            return effect ? static_cast<VstIntPtr>(effect->uniqueID) : 0;
+        case audioMasterIdle:
+            return 0;
+        case audioMasterGetTime: {
+            const VstInt32 mask = static_cast<VstInt32>(value);
+            const VstTimeInfo* ti = reinterpret_cast<const VstTimeInfo*>(&s.time);
+            if ((ti->flags & mask) != 0) return reinterpret_cast<VstIntPtr>(ti);
+            // samplePos/sampleRate are always valid in VST 2.4
+            return reinterpret_cast<VstIntPtr>(ti);
+        }
+        case audioMasterProcessEvents: {
+            if (!ptr) return 0;
+            VstEvents* events = reinterpret_cast<VstEvents*>(ptr);
+            for (VstInt32 i = 0; i < events->numEvents; ++i) {
+                VstEvent* ev = events->events[i];
+                if (!ev) continue;
+                if (ev->type == kVstMidiType) {
+                    VstMidiEvent* me = reinterpret_cast<VstMidiEvent*>(ev);
+                    MidiEventSlot slot{};
+                    slot.deltaFrames = me->deltaFrames;
+                    slot.type = static_cast<uint32_t>(kVstMidiType);
+                    slot.flags = static_cast<uint32_t>(me->flags);
+                    slot.noteLength = me->noteLength;
+                    slot.noteOffset = me->noteOffset;
+                    uint32_t data = 0;
+                    for (int b = 0; b < 4; ++b)
+                        data |= static_cast<uint32_t>(static_cast<uint8_t>(me->midiData[b])) << (b * 8);
+                    slot.data = data;
+                    slot.detuneVelocity =
+                        static_cast<uint32_t>(static_cast<uint8_t>(me->detune)) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(me->noteOffVelocity)) << 8);
+                    slot.id = 0;
+                    midiRingPush(s.midiOut, slot);
+                }
+            }
+            return 1;
+        }
+        case audioMasterIOChanged: {
+            if (effect) {
+                s.header.numInputs = static_cast<uint32_t>(std::max(0, effect->numInputs));
+                s.header.numOutputs = static_cast<uint32_t>(std::max(0, effect->numOutputs));
+                s.header.initialDelay = static_cast<uint32_t>(std::max(0, effect->initialDelay));
+            }
+            fetchOr32(s.header.status, kStIoChanged, std::memory_order_acq_rel);
+            return 1;
+        }
+        case audioMasterSizeWindow: {
+            const int32_t w = index > 0 ? index : 1;
+            const int32_t h = static_cast<int32_t>(value) > 0 ? static_cast<int32_t>(value) : 1;
+            s.gui.width = w;
+            s.gui.height = h;
+            s.gui.right = s.gui.left + w;
+            s.gui.bottom = s.gui.top + h;
+            fetchOr32(s.gui.flags, kGuiRectValid, std::memory_order_acq_rel);
+            uint64_t seq = load64(s.gui.resizeSeq, std::memory_order_relaxed) + 1;
+            store64(s.gui.resizeSeq, seq, std::memory_order_release);
+            if (ctx->guiReqEvent) SetEvent(ctx->guiReqEvent);
+            return 1;
+        }
+        case audioMasterGetSampleRate:
+            return static_cast<VstIntPtr>(load32(s.header.sampleRate));
+        case audioMasterGetBlockSize:
+            return static_cast<VstIntPtr>(load32(s.header.blockSize));
+        case audioMasterGetInputLatency:
+        case audioMasterGetOutputLatency:
+            return 0;
+        case audioMasterGetCurrentProcessLevel:
+            return kVstProcessLevelRealtime;
+        case audioMasterGetAutomationState:
+            return 1;  // kVstAutomationOff? 0=off,1=read,2=write,3=readwrite -> reading
+        case audioMasterGetVendorString:
+            if (ptr) copyCstr(static_cast<char*>(ptr), 64, "JasonPark Bridge");
+            return 1;
+        case audioMasterGetProductString:
+            if (ptr) copyCstr(static_cast<char*>(ptr), 64, "JasonPark Bridge Helper");
+            return 1;
+        case audioMasterGetVendorVersion:
+            return 1000;
+        case audioMasterVendorSpecific:
+            return 0;
+        case audioMasterCanDo:
+            return canDoSupported(static_cast<const char*>(ptr)) ? 1 : 0;
+        case audioMasterGetLanguage:
+            return kVstLangEnglish;
+        case audioMasterGetDirectory:
+            return reinterpret_cast<VstIntPtr>(ctx->dllDirAnsi.c_str());
+        case audioMasterUpdateDisplay: {
+            s.params.editState = 3;
+            s.params.editIndex = 0;
+            fetchAdd64(s.params.editSeq, 1, std::memory_order_acq_rel);
+            refreshParamSnapshot(*ctx);
+            fetchOr32(s.header.status, kStParamUpdated, std::memory_order_acq_rel);
+            return 0;
+        }
+        case audioMasterBeginEdit:
+            s.params.editIndex = static_cast<uint32_t>(index);
+            s.params.editState = 1;
+            fetchAdd64(s.params.editSeq, 1, std::memory_order_acq_rel);
+            return 0;
+        case audioMasterEndEdit:
+            s.params.editIndex = static_cast<uint32_t>(index);
+            s.params.editState = 2;
+            fetchAdd64(s.params.editSeq, 1, std::memory_order_acq_rel);
+            return 0;
+        case audioMasterPinConnected:
+            return 0;
+        case audioMasterNeedIdle:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Plugin load / metadata
+// ---------------------------------------------------------------------------
+inline std::string formatSeh(DWORD code) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "SEH 0x%08lX", static_cast<unsigned long>(code));
+    return std::string(buf);
+}
+
+inline bool pluginDispatchString(AEffect* eff, VstInt32 opcode, int index, char* buf,
+                                 std::size_t cap, DWORD& crashCode) {
+    buf[0] = 0;
+    crashCode = 0;
+    JPB_SEH_TRY {
+        eff->dispatcher(eff, opcode, index, 0, buf, 0.0f);
+    }
+    JPB_SEH_EXCEPT(crashCode) {
+    }
+    buf[cap - 1] = 0;
+    return crashCode == 0;
+}
+
+// ---- SEH-isolated plug-in call helpers ------------------------------------
+// MSVC forbids __try in functions that need C++ object unwinding (C2712), so
+// every guarded third-party call lives in a tiny POD-only helper.
+inline HMODULE sehLoadLibraryW(const wchar_t* path, DWORD& code) {
+    code = 0;
+    HMODULE m = nullptr;
+    JPB_SEH_TRY {
+        m = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+    JPB_SEH_EXCEPT(code) { m = nullptr; }
+    return m;
+}
+
+inline AEffect* sehCallEntry(VstPluginMainProc proc, audioMasterCallback cb, DWORD& code) {
+    code = 0;
+    AEffect* e = nullptr;
+    JPB_SEH_TRY {
+        e = proc(cb);
+    }
+    JPB_SEH_EXCEPT(code) { e = nullptr; }
+    return e;
+}
+
+inline bool sehDispatchVoid(AEffect* e, VstInt32 op, VstInt32 idx, VstIntPtr val, void* ptr,
+                            float opt, DWORD& code) {
+    code = 0;
+    JPB_SEH_TRY {
+        e->dispatcher(e, op, idx, val, ptr, opt);
+    }
+    JPB_SEH_EXCEPT(code) { code = code ? code : 1; }
+    return code == 0;
+}
+
+inline VstIntPtr sehDispatchRet(AEffect* e, VstInt32 op, VstInt32 idx, VstIntPtr val, void* ptr,
+                                float opt, DWORD& code) {
+    code = 0;
+    VstIntPtr r = 0;
+    JPB_SEH_TRY {
+        r = e->dispatcher(e, op, idx, val, ptr, opt);
+    }
+    JPB_SEH_EXCEPT(code) { r = 0; }
+    return r;
+}
+
+inline float sehGetParam(AEffect* e, VstInt32 idx, DWORD& code) {
+    code = 0;
+    float v = 0.0f;
+    JPB_SEH_TRY {
+        v = e->getParameter(e, idx);
+    }
+    JPB_SEH_EXCEPT(code) { v = 0.0f; }
+    return v;
+}
+
+inline void sehSetParam(AEffect* e, VstInt32 idx, float v, DWORD& code) {
+    code = 0;
+    JPB_SEH_TRY {
+        e->setParameter(e, idx, v);
+    }
+    JPB_SEH_EXCEPT(code) { code = code ? code : 1; }
+}
+
+// Loads the DLL and initialises the plug-in. On failure fills err and crash.
+inline bool loadPlugin(HelperContext& ctx, std::string& err, bool& crash) {
+    crash = false;
+    DWORD code = 0;
+    std::wstring dir = directoryOf(ctx.dllPath);
+    ctx.dllDirAnsi = wideToAnsi(dir);
+    SetDllDirectoryW(dir.c_str());
+
+    HMODULE mod = sehLoadLibraryW(ctx.dllPath.c_str(), code);
+    if (code != 0) {
+        crash = true;
+        err = formatSeh(code);
+        return false;
+    }
+    if (!mod) {
+        err = "LoadLibrary failed (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    ctx.pluginModule = mod;
+
+    FARPROC procRaw = GetProcAddress(mod, "VSTPluginMain");
+    if (!procRaw) procRaw = GetProcAddress(mod, "main");
+    if (!procRaw) {
+        err = "VSTPluginMain / main export not found";
+        return false;
+    }
+    VstPluginMainProc proc = nullptr;
+    static_assert(sizeof(proc) == sizeof(procRaw), "function pointer size");
+    std::memcpy(&proc, &procRaw, sizeof(proc));
+    ctx.entry = proc;
+
+    AEffect* eff = sehCallEntry(proc, audioMasterProc, code);
+    if (code != 0) {
+        crash = true;
+        err = formatSeh(code);
+        return false;
+    }
+    if (!eff || eff->magic != kEffectMagic) {
+        err = "VSTPluginMain returned an invalid AEffect";
+        return false;
+    }
+    if (!eff->dispatcher) {
+        err = "AEffect::dispatcher is null";
+        return false;
+    }
+    ctx.effect = eff;
+    AEffect* e = eff;
+
+    // effOpen
+    if (!sehDispatchVoid(e, effOpen, 0, 0, nullptr, 0.0f, code)) {
+        crash = true;
+        err = formatSeh(code);
+        return false;
+    }
+    if (e->dispatcher) {
+        // Some plug-ins allocate their AEffect during effOpen; re-read.
+        ctx.effect = e;
+    }
+
+    SharedState& s = *ctx.shm;
+    const uint32_t reqSampleRate = load32(s.header.sampleRate) ? load32(s.header.sampleRate) : 48000u;
+    const uint32_t reqBlockSize = load32(s.header.maxBlockSize) ? load32(s.header.maxBlockSize) : 1024u;
+    const bool wantDouble = load32(s.header.useDouble) != 0;
+
+    ctx.canReplacing = (e->processReplacing != nullptr);
+    ctx.canDouble = (e->processDoubleReplacing != nullptr) &&
+                    ((e->flags & effFlagsCanDoubleReplacing) != 0);
+    ctx.hasEditor = (e->flags & effFlagsHasEditor) != 0;
+    ctx.isSynth = (e->flags & effFlagsIsSynth) != 0;
+    ctx.useDouble = wantDouble && ctx.canDouble;
+
+    uint32_t np = e->numParams > 0 ? static_cast<uint32_t>(e->numParams) : 0u;
+    if (np > kMaxParams) np = kMaxParams;
+    ctx.numParams = np;
+
+    char nameBuf[64]{};
+    char vendorBuf[96]{};
+    char productBuf[96]{};
+    if (!pluginDispatchString(e, effGetEffectName, 0, nameBuf, sizeof(nameBuf), code)) {
+        crash = true;
+    }
+    if (!crash && !pluginDispatchString(e, effGetVendorString, 0, vendorBuf, sizeof(vendorBuf), code))
+        crash = true;
+    if (!crash && !pluginDispatchString(e, effGetProductString, 0, productBuf, sizeof(productBuf), code))
+        crash = true;
+
+    int64_t vendorVersion = 0, category = 0, tailSize = 0, vstVersion = 0;
+    vendorVersion = sehDispatchRet(e, effGetVendorVersion, 0, 0, nullptr, 0.0f, code);
+    if (code == 0) category = sehDispatchRet(e, effGetPlugCategory, 0, 0, nullptr, 0.0f, code);
+    if (code == 0) tailSize = sehDispatchRet(e, effGetTailSize, 0, 0, nullptr, 0.0f, code);
+    if (code == 0) vstVersion = sehDispatchRet(e, effGetVstVersion, 0, 0, nullptr, 0.0f, code);
+    if (code == 0)
+        sehDispatchVoid(e, effSetSampleRate, 0, 0, nullptr, static_cast<float>(reqSampleRate), code);
+    if (code == 0)
+        sehDispatchVoid(e, effSetBlockSize, 0, static_cast<VstIntPtr>(reqBlockSize), nullptr, 0.0f, code);
+    if (code == 0 && ctx.useDouble) {
+        sehDispatchVoid(e, effSetProcessPrecision, 0, 1, nullptr, 0.0f, code);
+    }
+    if (code == 0) sehDispatchVoid(e, effMainsChanged, 0, 0, nullptr, 0.0f, code);
+    if (code != 0) {
+        crash = true;
+        err = formatSeh(code);
+        return false;
+    }
+
+    // Parameter snapshot
+    s.params.count = np;
+    for (uint32_t i = 0; i < np; ++i) {
+        float v = sehGetParam(e, static_cast<VstInt32>(i), code);
+        if (code != 0) {
+            crash = true;
+            err = formatSeh(code);
+            return false;
+        }
+        s.params.values[i] = clamp01(v);
+    }
+    store64(s.params.version, 1, std::memory_order_release);
+
+    // Header metadata
+    s.header.helperPid = static_cast<uint32_t>(GetCurrentProcessId());
+    s.header.sampleRate = reqSampleRate;
+    s.header.maxBlockSize = reqBlockSize;
+    s.header.blockSize = reqBlockSize;
+    s.header.numInputs = static_cast<uint32_t>(std::max(0, e->numInputs));
+    s.header.numOutputs = static_cast<uint32_t>(std::max(0, e->numOutputs));
+    s.header.useDouble = ctx.useDouble ? 1u : 0u;
+    s.header.numParams = np;
+    s.header.numPrograms = static_cast<uint32_t>(std::max(0, e->numPrograms));
+    s.header.plugCategory = static_cast<uint32_t>(category);
+    s.header.uniqueID = e->uniqueID;
+    s.header.vendorVersion = static_cast<int32_t>(vendorVersion);
+    s.header.pluginFlags = static_cast<uint32_t>(e->flags);
+    s.header.initialDelay = static_cast<uint32_t>(std::max(0, e->initialDelay));
+    s.header.tailSize = static_cast<uint32_t>(tailSize > 0 ? tailSize : 0);
+    s.header.hostVersion = 2400;
+    s.header.protocolFlags = kPfHelper64;
+#if !defined(JPB_HELPER_X64)
+    s.header.protocolFlags = 0;
+#endif
+    (void)vstVersion;
+
+    uint32_t status = kStReady | kStLoaded;
+    if (ctx.useDouble) status |= kStDoublePref;
+    if (ctx.canDouble) status |= kStCanDouble;
+    if (ctx.canReplacing || e->process != nullptr) status |= kStCanReplacing;
+    if (ctx.hasEditor) status |= kStHasEditor;
+    if (ctx.isSynth || category == kPlugCategSynth) status |= kStIsSynth;
+    if ((e->flags & effFlagsProgramChunks) != 0) status |= kStProgramChunks;
+    store32(s.header.status, status, std::memory_order_release);
+
+    // Keep name/vendor in call.text as fallback informational payload
+    (void)nameBuf;
+    (void)vendorBuf;
+    (void)productBuf;
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Audio thread
+// ---------------------------------------------------------------------------
+inline void markThreadCrash(HelperContext& ctx, DWORD code) {
+    if (!ctx.shm) return;
+    ctx.pluginDead.store(true, std::memory_order_release);
+    ctx.shm->header.pluginCrashed = 1;
+    fetchOr32(ctx.shm->header.status, kStCrashed | kStError, std::memory_order_acq_rel);
+    ctx.shm->audio.reserved = static_cast<uint64_t>(code);
+}
+
+struct AudioScratch {
+    VstMidiEvent* midiEvents = nullptr;
+    VstEvent** midiPtrs = nullptr;
+    uint8_t* vstEventsBuf = nullptr;
+    float** inF = nullptr;
+    float** outF = nullptr;
+    double** inD = nullptr;
+    double** outD = nullptr;
+    float* zeroInF[kMaxChannels]{};    // silence buffers for unused inputs
+    double* zeroInD[kMaxChannels]{};
+    float* zeroOutF[kMaxChannels]{};
+    double* zeroOutD[kMaxChannels]{};
+};
+
+inline bool allocAudioScratch(AudioScratch& sc) {
+    sc.midiEvents = static_cast<VstMidiEvent*>(
+        VirtualAlloc(nullptr, sizeof(VstMidiEvent) * kMidiQueueCapacity, MEM_COMMIT | MEM_RESERVE,
+                     PAGE_READWRITE));
+    sc.midiPtrs = static_cast<VstEvent**>(
+        VirtualAlloc(nullptr, sizeof(VstEvent*) * kMidiQueueCapacity, MEM_COMMIT | MEM_RESERVE,
+                     PAGE_READWRITE));
+    // VstEvents header: numEvents + ptr-sized reserved + variable event pointer array
+    const std::size_t hdr = sizeof(VstInt32) + sizeof(VstIntPtr) + 16;
+    sc.vstEventsBuf = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, hdr + sizeof(VstEvent*) * kMidiQueueCapacity, MEM_COMMIT | MEM_RESERVE,
+                     PAGE_READWRITE));
+    sc.inF = static_cast<float**>(
+        VirtualAlloc(nullptr, sizeof(float*) * kMaxChannels, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    sc.outF = static_cast<float**>(
+        VirtualAlloc(nullptr, sizeof(float*) * kMaxChannels, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    sc.inD = static_cast<double**>(
+        VirtualAlloc(nullptr, sizeof(double*) * kMaxChannels, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    sc.outD = static_cast<double**>(
+        VirtualAlloc(nullptr, sizeof(double*) * kMaxChannels, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    for (uint32_t ch = 0; ch < kMaxChannels; ++ch) {
+        sc.zeroInF[ch] = static_cast<float*>(VirtualAlloc(nullptr, sizeof(float) * kMaxBlockSize,
+                                                           MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        sc.zeroInD[ch] = static_cast<double*>(VirtualAlloc(nullptr, sizeof(double) * kMaxBlockSize,
+                                                            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        sc.zeroOutF[ch] = static_cast<float*>(VirtualAlloc(nullptr, sizeof(float) * kMaxBlockSize,
+                                                            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        sc.zeroOutD[ch] = static_cast<double*>(VirtualAlloc(nullptr, sizeof(double) * kMaxBlockSize,
+                                                            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    }
+    return sc.midiEvents && sc.midiPtrs && sc.vstEventsBuf && sc.inF && sc.outF && sc.inD &&
+           sc.outD && sc.zeroInF[0] && sc.zeroInD[0] && sc.zeroOutF[0] && sc.zeroOutD[0];
+}
+
+inline void freeAudioScratch(AudioScratch& sc) {
+    if (sc.midiEvents) VirtualFree(sc.midiEvents, 0, MEM_RELEASE);
+    if (sc.midiPtrs) VirtualFree(sc.midiPtrs, 0, MEM_RELEASE);
+    if (sc.vstEventsBuf) VirtualFree(sc.vstEventsBuf, 0, MEM_RELEASE);
+    if (sc.inF) VirtualFree(sc.inF, 0, MEM_RELEASE);
+    if (sc.outF) VirtualFree(sc.outF, 0, MEM_RELEASE);
+    if (sc.inD) VirtualFree(sc.inD, 0, MEM_RELEASE);
+    if (sc.outD) VirtualFree(sc.outD, 0, MEM_RELEASE);
+    for (uint32_t ch = 0; ch < kMaxChannels; ++ch) {
+        if (sc.zeroInF[ch]) VirtualFree(sc.zeroInF[ch], 0, MEM_RELEASE);
+        if (sc.zeroInD[ch]) VirtualFree(sc.zeroInD[ch], 0, MEM_RELEASE);
+        if (sc.zeroOutF[ch]) VirtualFree(sc.zeroOutF[ch], 0, MEM_RELEASE);
+        if (sc.zeroOutD[ch]) VirtualFree(sc.zeroOutD[ch], 0, MEM_RELEASE);
+    }
+}
+
+inline void silenceOutputs(HelperContext& ctx, uint32_t n, bool useDouble) {
+    AudioBuffers& b = ctx.shm->audioBufs;
+    const uint32_t outs = std::min<uint32_t>(load32(ctx.shm->header.numOutputs), kMaxChannels);
+    if (useDouble) {
+        for (uint32_t ch = 0; ch < outs; ++ch)
+            for (uint32_t i = 0; i < n; ++i) b.outD[ch][i] = 0.0;
+    } else {
+        for (uint32_t ch = 0; ch < outs; ++ch)
+            for (uint32_t i = 0; i < n; ++i) b.outF[ch][i] = 0.0f;
+    }
+}
+
+inline DWORD WINAPI audioThreadProc(LPVOID param) {
+    HelperContext& ctx = *reinterpret_cast<HelperContext*>(param);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+    AudioScratch sc;
+    if (!allocAudioScratch(sc)) {
+        markThreadCrash(ctx, 0xE0000001u);
+        return 1;
+    }
+
+    SharedState& s = *ctx.shm;
+    HANDLE handles[2] = {ctx.audioReqEvent, ctx.audioStopEvent};
+    uint64_t lastSeq = 0;
+
+    for (;;) {
+        DWORD w = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        if (w == WAIT_OBJECT_0 + 1) break;
+        if (w != WAIT_OBJECT_0) continue;
+
+        AudioChannel& ac = s.audio;
+        const uint64_t seq = load64(ac.requestSeq, std::memory_order_acquire);
+        if (seq == 0 || seq == lastSeq) continue;
+        lastSeq = seq;
+
+        if (ctx.pluginDead.load(std::memory_order_acquire) || !ctx.effect) {
+            store32(ac.status, kAudioCrashed, std::memory_order_relaxed);
+            store64(ac.doneSeq, seq, std::memory_order_release);
+            SetEvent(ctx.audioAckEvent);
+            continue;
+        }
+
+        const uint32_t flags = load32(ac.flags, std::memory_order_relaxed);
+        uint32_t n = load32(ac.numSamples, std::memory_order_relaxed);
+        if (n > kMaxBlockSize) n = kMaxBlockSize;
+        const uint32_t ins = std::min<uint32_t>(load32(s.header.numInputs), kMaxChannels);
+        const uint32_t outs = std::min<uint32_t>(load32(s.header.numOutputs), kMaxChannels);
+        const bool useDouble = ctx.useDouble && (flags & kAudioDouble) != 0;
+        const LARGE_INTEGER t0 = [] { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q; }();
+
+        // 1) parameter changes queued by the host
+        ParamChangeSlot pc{};
+        while (paramRingPop(s.paramIn, pc)) {
+            if (pc.index >= 0 && static_cast<uint32_t>(pc.index) < ctx.numParams) {
+                float v = clamp01(pc.value);
+                s.params.values[pc.index] = v;
+                DWORD pcCode = 0;
+                JPB_SEH_TRY {
+                    ctx.effect->setParameter(ctx.effect, pc.index, v);
+                }
+                JPB_SEH_EXCEPT(pcCode) {
+                    markThreadCrash(ctx, pcCode);
+                }
+                if (ctx.pluginDead.load(std::memory_order_acquire)) break;
+            }
+        }
+        if (ctx.pluginDead.load(std::memory_order_acquire)) {
+            silenceOutputs(ctx, n, useDouble);
+            markThreadCrash(ctx, s.audio.reserved);
+            store32(ac.status, kAudioCrashed, std::memory_order_relaxed);
+            store64(ac.doneSeq, seq, std::memory_order_release);
+            SetEvent(ctx.audioAckEvent);
+            continue;
+        }
+
+        // 2) MIDI events queued by the host
+        uint32_t eventCount = 0;
+        MidiEventSlot slot{};
+        while (midiRingPop(s.midiIn, slot)) {
+            if (eventCount >= kMidiQueueCapacity) break;
+            if (slot.type == static_cast<uint32_t>(kVstMidiType)) {
+                VstMidiEvent& me = sc.midiEvents[eventCount];
+                std::memset(&me, 0, sizeof(me));
+                me.type = kVstMidiType;
+                me.byteSize = static_cast<VstInt32>(sizeof(VstMidiEvent));
+                me.deltaFrames = slot.deltaFrames;
+                me.flags = static_cast<VstInt32>(slot.flags);
+                me.noteLength = slot.noteLength;
+                me.noteOffset = slot.noteOffset;
+                for (int b = 0; b < 4; ++b)
+                    me.midiData[b] = static_cast<char>((slot.data >> (b * 8)) & 0xFF);
+                me.detune = static_cast<char>(slot.detuneVelocity & 0xFF);
+                me.noteOffVelocity = static_cast<char>((slot.detuneVelocity >> 8) & 0xFF);
+                sc.midiPtrs[eventCount] = reinterpret_cast<VstEvent*>(&me);
+                ++eventCount;
+            }
+        }
+
+        // 3) build planar pointer tables pointing straight at the shared buffers
+        AudioBuffers& ab = s.audioBufs;
+        for (uint32_t ch = 0; ch < kMaxChannels; ++ch) {
+            sc.inF[ch] = (ch < ins) ? ab.inF[ch] : sc.zeroInF[ch];
+            sc.outF[ch] = (ch < outs) ? ab.outF[ch] : sc.zeroOutF[ch];
+            sc.inD[ch] = (ch < ins) ? ab.inD[ch] : sc.zeroInD[ch];
+            sc.outD[ch] = (ch < outs) ? ab.outD[ch] : sc.zeroOutD[ch];
+        }
+        // zero unused input channels so the plug-in never reads garbage
+        for (uint32_t ch = ins; ch < kMaxChannels; ++ch) {
+            std::memset(sc.zeroInF[ch], 0, sizeof(float) * n);
+            std::memset(sc.zeroInD[ch], 0, sizeof(double) * n);
+        }
+
+        DWORD crashCode = 0;
+        bool crashed = false;
+        AEffect* e = ctx.effect;
+
+        JPB_SEH_TRY {
+            if (eventCount > 0) {
+                VstEvents* evs = reinterpret_cast<VstEvents*>(sc.vstEventsBuf);
+                evs->numEvents = static_cast<VstInt32>(eventCount);
+                evs->reserved = 0;
+                VstEvent** ptrArr = reinterpret_cast<VstEvent**>(sc.vstEventsBuf +
+                                                                 sizeof(VstInt32) + sizeof(VstIntPtr));
+                for (uint32_t i = 0; i < eventCount; ++i) ptrArr[i] = sc.midiPtrs[i];
+                e->dispatcher(e, effProcessEvents, 0, 0, evs, 0.0f);
+            }
+            if (useDouble && e->processDoubleReplacing) {
+                e->processDoubleReplacing(e, sc.inD, sc.outD, static_cast<VstInt32>(n));
+            } else if (e->processReplacing) {
+                e->processReplacing(e, sc.inF, sc.outF, static_cast<VstInt32>(n));
+            } else if (e->process) {
+                for (uint32_t ch = 0; ch < outs; ++ch)
+                    std::memset(sc.outF[ch], 0, sizeof(float) * n);
+                e->process(e, sc.inF, sc.outF, static_cast<VstInt32>(n));
+            } else {
+                for (uint32_t ch = 0; ch < outs; ++ch)
+                    std::memset(ab.outF[ch], 0, sizeof(float) * n);
+            }
+        }
+        JPB_SEH_EXCEPT(crashCode) {
+            crashed = true;
+        }
+
+        if (crashed || crashCode != 0) {
+            silenceOutputs(ctx, n, useDouble);
+            ctx.pluginDead.store(true, std::memory_order_release);
+            s.header.pluginCrashed = 1;
+            fetchOr32(s.header.status, kStCrashed | kStError, std::memory_order_acq_rel);
+            store32(ac.status, kAudioCrashed, std::memory_order_relaxed);
+            ac.reserved = static_cast<uint64_t>(crashCode);
+            store64(ac.doneSeq, seq, std::memory_order_release);
+            SetEvent(ctx.audioAckEvent);
+            continue;
+        }
+
+        LARGE_INTEGER t1, freq;
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&freq);
+        uint64_t ns = freq.QuadPart > 0
+                          ? static_cast<uint64_t>((t1.QuadPart - t0.QuadPart) * 1000000000LL / freq.QuadPart)
+                          : 0;
+        ac.processTimeNs = ns;
+        store32(ac.status, kAudioOk, std::memory_order_relaxed);
+        store64(ac.doneSeq, seq, std::memory_order_release);
+        SetEvent(ctx.audioAckEvent);
+    }
+
+    freeAudioScratch(sc);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+//  GUI thread
+// ---------------------------------------------------------------------------
+inline void guiThreadCrash(HelperContext& ctx, DWORD code) {
+    markThreadCrash(ctx, code);
+    fetchOr32(ctx.shm->header.status, kStEditorFault, std::memory_order_acq_rel);
+}
+
+inline void queryEditorRectGui(HelperContext& ctx) {
+    if (!ctx.effect || !ctx.effect->dispatcher) return;
+    void* rectPtr = nullptr;
+    DWORD code = 0;
+    JPB_SEH_TRY {
+        ctx.effect->dispatcher(ctx.effect, effEditGetRect, 0, 0, &rectPtr, 0.0f);
+    }
+    JPB_SEH_EXCEPT(code) {
+        rectPtr = nullptr;
+    }
+    if (rectPtr) {
+        ERect* r = reinterpret_cast<ERect*>(rectPtr);
+        const int32_t w = static_cast<int32_t>(r->right) - static_cast<int32_t>(r->left);
+        const int32_t h = static_cast<int32_t>(r->bottom) - static_cast<int32_t>(r->top);
+        if (w > 0 && h > 0) {
+            ctx.guiRectTop.store(r->top);
+            ctx.guiRectLeft.store(r->left);
+            ctx.guiRectBottom.store(r->bottom);
+            ctx.guiRectRight.store(r->right);
+            GuiChannel& g = ctx.shm->gui;
+            g.top = r->top;
+            g.left = r->left;
+            g.bottom = r->bottom;
+            g.right = r->right;
+            g.width = w;
+            g.height = h;
+            fetchOr32(g.flags, kGuiRectValid, std::memory_order_acq_rel);
+        }
+    }
+}
+
+inline DWORD WINAPI guiThreadProc(LPVOID param) {
+    HelperContext& ctx = *reinterpret_cast<HelperContext*>(param);
+
+    // Per-monitor-v2 DPI awareness for the thread that owns the plug-in UI.
+    using SetThreadDpiAwarenessContextFn = HANDLE(WINAPI*)(HANDLE);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        FARPROC rawDpi = GetProcAddress(user32, "SetThreadDpiAwarenessContext");
+        SetThreadDpiAwarenessContextFn setDpi = nullptr;
+        if (rawDpi) std::memcpy(&setDpi, &rawDpi, sizeof(setDpi));
+        if (setDpi) setDpi(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
+    }
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    bool editorOpen = false;
+    HANDLE handles[2] = {ctx.guiWakeEvent, ctx.stopEvent};
+
+    for (;;) {
+        const DWORD waitMs = editorOpen ? 25 : INFINITE;
+        DWORD w = WaitForMultipleObjects(2, handles, FALSE, waitMs);
+        if (w == WAIT_OBJECT_0 + 1) break;
+
+        if (w == WAIT_TIMEOUT) {
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (editorOpen && ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
+                DWORD code = 0;
+                JPB_SEH_TRY {
+                    ctx.effect->dispatcher(ctx.effect, effEditIdle, 0, 0, nullptr, 0.0f);
+                }
+                JPB_SEH_EXCEPT(code) {
+                    guiThreadCrash(ctx, code);
+                    editorOpen = false;
+                }
+            }
+            continue;
+        }
+        if (w != WAIT_OBJECT_0) break;
+
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        int cmd = ctx.guiCommand.exchange(0);
+        if (cmd == kGuiCmdQuit) break;
+        if (cmd == 0) continue;
+
+        if (cmd == kGuiCmdOpen) {
+            DWORD code = 0;
+            VstIntPtr ret = 0;
+            HWND parent = ctx.guiParentHwnd;
+            if (ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
+                JPB_SEH_TRY {
+                    ret = ctx.effect->dispatcher(ctx.effect, effEditOpen, 0, 0, parent, 0.0f);
+                }
+                JPB_SEH_EXCEPT(code) {
+                    ret = 0;
+                }
+            }
+            if (code != 0) {
+                guiThreadCrash(ctx, code);
+                ret = 0;
+            }
+            editorOpen = (ret != 0);
+            ctx.editorOpen.store(editorOpen);
+            ctx.guiResult.store(static_cast<uint32_t>(ret));
+            if (editorOpen) {
+                fetchOr32(ctx.shm->gui.flags, kGuiEditorOpen, std::memory_order_acq_rel);
+                queryEditorRectGui(ctx);
+            }
+        } else if (cmd == kGuiCmdClose) {
+            if (editorOpen && ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
+                DWORD code = 0;
+                JPB_SEH_TRY {
+                    ctx.effect->dispatcher(ctx.effect, effEditClose, 0, 0, nullptr, 0.0f);
+                }
+                JPB_SEH_EXCEPT(code) {
+                    guiThreadCrash(ctx, code);
+                }
+            }
+            editorOpen = false;
+            ctx.editorOpen.store(false);
+            ctx.guiResult.store(1);
+            fetchAnd32(ctx.shm->gui.flags, ~static_cast<uint32_t>(kGuiEditorOpen),
+                       std::memory_order_acq_rel);
+        } else if (cmd == kGuiCmdIdle) {
+            if (editorOpen && ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
+                DWORD code = 0;
+                JPB_SEH_TRY {
+                    ctx.effect->dispatcher(ctx.effect, effEditIdle, 0, 0, nullptr, 0.0f);
+                }
+                JPB_SEH_EXCEPT(code) {
+                    guiThreadCrash(ctx, code);
+                    editorOpen = false;
+                }
+            }
+            ctx.guiResult.store(1);
+        }
+        SetEvent(ctx.guiDoneEvent);
+    }
+
+    if (editorOpen && ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
+        DWORD code = 0;
+        JPB_SEH_TRY {
+            ctx.effect->dispatcher(ctx.effect, effEditClose, 0, 0, nullptr, 0.0f);
+        }
+        JPB_SEH_EXCEPT(code) {
+        }
+    }
+    CoUninitialize();
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Control request execution
+// ---------------------------------------------------------------------------
+inline void writeCallText(HelperContext& ctx, const char* text) {
+    CallChannel& c = ctx.shm->call;
+    copyCstr(c.text, sizeof(c.text), text);
+}
+
+inline void finishCall(HelperContext& ctx, uint64_t reqSeq, uint32_t state) {
+    CallChannel& c = ctx.shm->call;
+    store32(c.state, state, std::memory_order_relaxed);
+    store64(c.ackSeq, reqSeq, std::memory_order_release);
+    if (ctx.ackEvent) SetEvent(ctx.ackEvent);
+}
+
+inline bool sendGuiCommand(HelperContext& ctx, int cmd, HWND parent, uint32_t timeoutMs,
+                           uint32_t& result) {
+    result = 0;
+    if (!ctx.guiThread || !ctx.guiWakeEvent || !ctx.guiDoneEvent) return false;
+    ctx.guiParentHwnd = parent;
+    ResetEvent(ctx.guiDoneEvent);
+    ctx.guiCommand.store(cmd);
+    SetEvent(ctx.guiWakeEvent);
+    DWORD w = WaitForSingleObject(ctx.guiDoneEvent, timeoutMs);
+    if (w != WAIT_OBJECT_0) return false;
+    result = ctx.guiResult.load(std::memory_order_acquire);
+    return true;
+}
+
+inline void serviceControlRequest(HelperContext& ctx) {
+    CallChannel& c = ctx.shm->call;
+    const uint64_t reqSeq = load64(c.reqSeq, std::memory_order_acquire);
+    if (reqSeq == ctx.lastCallSeq) return;
+    ctx.lastCallSeq = reqSeq;
+
+    const uint32_t kind = load32(c.kind, std::memory_order_relaxed);
+    const int32_t opcode = c.opcode;
+    const int32_t index = c.index;
+    const int64_t value = c.value;
+    const float opt = c.opt;
+    const uint32_t dataBytes = c.dataBytes;
+
+    int64_t result = 0;
+    int32_t result32 = 0;
+    uint32_t outBytes = 0;
+    char reply[256];
+    reply[0] = 0;
+    uint32_t finalState = kCallDone;
+    bool crashed = false;
+
+    auto appendReply = [&](const char* s) { copyCstr(reply, sizeof(reply), s); };
+
+    if (ctx.pluginDead.load(std::memory_order_acquire) ||
+        (kind != static_cast<uint32_t>(CallKind::kQueryStatus) &&
+         kind != static_cast<uint32_t>(CallKind::kShutdown) && ctx.shm->header.pluginCrashed)) {
+        finalState = kCallCrashed;
+        appendReply("plug-in crashed");
+    } else if (kind == static_cast<uint32_t>(CallKind::kNone) ||
+               kind == static_cast<uint32_t>(CallKind::kQueryStatus)) {
+        appendReply("ready");
+        result = static_cast<int64_t>(load32(ctx.shm->header.status));
+    } else if (kind == static_cast<uint32_t>(CallKind::kShutdown)) {
+        ctx.shutdown.store(true);
+        appendReply("bye");
+        result = 1;
+    } else if (!ctx.effect) {
+        finalState = kCallError;
+        appendReply("plug-in not loaded");
+    } else {
+        AEffect* e = ctx.effect;
+        SharedState& s = *ctx.shm;
+        const CallKind ck = static_cast<CallKind>(kind);
+        DWORD code = 0;
+
+        JPB_SEH_TRY {
+            switch (ck) {
+                case CallKind::kClose:
+                    e->dispatcher(e, effClose, 0, 0, nullptr, 0.0f);
+                    result = 1;
+                    break;
+                case CallKind::kSetProgram:
+                    e->dispatcher(e, effSetProgram, 0, static_cast<VstIntPtr>(value), nullptr, 0.0f);
+                    refreshParamSnapshot(ctx);
+                    result = 1;
+                    break;
+                case CallKind::kGetProgram:
+                    result = e->dispatcher(e, effGetProgram, 0, 0, nullptr, 0.0f);
+                    break;
+                case CallKind::kSetSampleRate: {
+                    const uint32_t sr = static_cast<uint32_t>(opt > 0 ? opt + 0.5f : 0.0f);
+                    if (sr > 0) store32(s.header.sampleRate, sr, std::memory_order_release);
+                    e->dispatcher(e, effSetSampleRate, 0, 0, nullptr, opt);
+                    refreshParamSnapshot(ctx);
+                    result = 1;
+                    break;
+                }
+                case CallKind::kSetBlockSize: {
+                    const uint32_t bs = value > 0 ? static_cast<uint32_t>(value) : 1024u;
+                    store32(s.header.blockSize, bs, std::memory_order_release);
+                    e->dispatcher(e, effSetBlockSize, 0, static_cast<VstIntPtr>(bs), nullptr, 0.0f);
+                    result = 1;
+                    break;
+                }
+                case CallKind::kMainsChanged:
+                    e->dispatcher(e, effMainsChanged, 0, static_cast<VstIntPtr>(value), nullptr, 0.0f);
+                    result = 1;
+                    break;
+                case CallKind::kGetChunk: {
+                    void* ptr = nullptr;
+                    int64_t n = e->dispatcher(e, effGetChunk, index, 0,
+                                              &ptr, 0.0f);
+                    s.chunk.index = static_cast<uint32_t>(index);
+                    s.chunk.direction = kChunkHelperToHost;
+                    s.chunk.reqSeq = reqSeq;
+                    s.chunk.doneSeq = reqSeq;
+                    if (n > 0 && ptr && ctx.chunk) {
+                        uint32_t bytes = static_cast<uint32_t>(n);
+                        if (bytes > kChunkCapacity) {
+                            bytes = kChunkCapacity;
+                            appendReply("chunk truncated to 8 MiB");
+                        }
+                        std::memcpy(ctx.chunk, ptr, bytes);
+                        s.chunk.bytes = bytes;
+                        s.chunk.status = 0;
+                        outBytes = bytes;
+                        result = n;
+                        result32 = static_cast<int32_t>(bytes);
+                    } else {
+                        s.chunk.bytes = 0;
+                        s.chunk.status = 1;
+                        result = 0;
+                        appendReply("no chunk");
+                    }
+                    break;
+                }
+                case CallKind::kSetChunk: {
+                    uint32_t bytes = std::min<uint32_t>(dataBytes, kChunkCapacity);
+                    VstIntPtr ret = e->dispatcher(e, effSetChunk, index,
+                                                  static_cast<VstIntPtr>(bytes), ctx.chunk, 0.0f);
+                    s.chunk.index = static_cast<uint32_t>(index);
+                    s.chunk.direction = kChunkHostToHelper;
+                    s.chunk.reqSeq = reqSeq;
+                    s.chunk.doneSeq = reqSeq;
+                    s.chunk.bytes = bytes;
+                    s.chunk.status = static_cast<uint32_t>(ret != 0 ? 0 : 1);
+                    refreshParamSnapshot(ctx);
+                    result = ret;
+                    break;
+                }
+                case CallKind::kCanBeAutomated:
+                    result = e->dispatcher(e, effCanBeAutomated, index, 0, nullptr, 0.0f);
+                    break;
+                case CallKind::kGetProgramName:
+                case CallKind::kSetProgramName:
+                case CallKind::kGetProgramNameIndexed: {
+                    char buf[64]{};
+                    if (ck == CallKind::kGetProgramName) {
+                        e->dispatcher(e, effGetProgramName, 0, 0, buf, 0.0f);
+                        copyCstr(reply, sizeof(reply), buf);
+                    } else if (ck == CallKind::kSetProgramName) {
+                        c.inText[63] = 0;
+                        e->dispatcher(e, effSetProgramName, 0, 0, c.inText, 0.0f);
+                        result = 1;
+                    } else {
+                        result = e->dispatcher(e, effGetProgramNameIndexed, index, 0, buf, 0.0f);
+                        copyCstr(reply, sizeof(reply), buf);
+                    }
+                    break;
+                }
+                case CallKind::kGetParamName:
+                case CallKind::kGetParamLabel:
+                case CallKind::kGetParamDisplay: {
+                    char buf[64]{};
+                    VstInt32 op = (ck == CallKind::kGetParamName)    ? effGetParamName
+                                  : (ck == CallKind::kGetParamLabel) ? effGetParamLabel
+                                                                      : effGetParamDisplay;
+                    if (index >= 0 && static_cast<uint32_t>(index) < ctx.numParams) {
+                        e->dispatcher(e, op, index, 0, buf, 0.0f);
+                    }
+                    copyCstr(reply, sizeof(reply), buf);
+                    result = 1;
+                    break;
+                }
+                case CallKind::kGetParamMetaAll: {
+                    const uint32_t np = ctx.numParams;
+                    if (ctx.chunk) {
+                        ParamMetaRecord* recs = reinterpret_cast<ParamMetaRecord*>(ctx.chunk);
+                        for (uint32_t i = 0; i < np; ++i) {
+                            ParamMetaRecord r{};
+                            r.index = i;
+                            r.stepCount = 0;
+                            r.minInteger = 0;
+                            r.maxInteger = 0;
+                            char nbuf[32]{};
+                            char lbuf[32]{};
+                            char dbuf[32]{};
+                            e->dispatcher(e, effGetParamName, static_cast<VstInt32>(i), 0, nbuf, 0.0f);
+                            e->dispatcher(e, effGetParamLabel, static_cast<VstInt32>(i), 0, lbuf, 0.0f);
+                            e->dispatcher(e, effGetParamDisplay, static_cast<VstInt32>(i), 0, dbuf, 0.0f);
+                            copyCstr(r.name, sizeof(r.name), nbuf);
+                            copyCstr(r.label, sizeof(r.label), lbuf);
+                            copyCstr(r.display, sizeof(r.display), dbuf);
+                            VstParameterProperties props{};
+                            VstIntPtr pr = e->dispatcher(e, effGetParameterProperties,
+                                                         static_cast<VstInt32>(i), 0, &props, 0.0f);
+                            if (pr > 0) {
+                                r.propsValid = 1;
+                                r.flags = static_cast<uint32_t>(props.flags);
+                                r.minInteger = props.minInteger;
+                                r.maxInteger = props.maxInteger;
+                                copyCstr(r.shortLabel, sizeof(r.shortLabel), props.shortLabel);
+                                if (props.flags & kVstParameterIsSwitch) {
+                                    r.stepCount = 1;
+                                } else if (props.flags & kVstParameterUsesIntegerMinMax) {
+                                    int32_t steps = props.maxInteger - props.minInteger;
+                                    r.stepCount = steps > 0 ? steps : 0;
+                                } else {
+                                    r.stepCount = 0;
+                                }
+                            }
+                            r.canAutomate = e->dispatcher(e, effCanBeAutomated,
+                                                          static_cast<VstInt32>(i), 0, nullptr,
+                                                          0.0f) != 0
+                                                ? 1u
+                                                : 0u;
+                            recs[i] = r;
+                        }
+                        outBytes = np * static_cast<uint32_t>(sizeof(ParamMetaRecord));
+                        s.chunk.direction = kChunkHelperToHost;
+                        s.chunk.bytes = outBytes;
+                        s.chunk.reqSeq = reqSeq;
+                        s.chunk.doneSeq = reqSeq;
+                        s.chunk.status = 0;
+                        result = static_cast<int64_t>(np);
+                    }
+                    break;
+                }
+                case CallKind::kSetParam: {
+                    if (index >= 0 && static_cast<uint32_t>(index) < kMaxParams) {
+                        const float v = clamp01(opt);
+                        e->setParameter(e, index, v);
+                        s.params.values[index] = v;
+                        fetchAdd64(s.params.version, 1, std::memory_order_acq_rel);
+                        result = 1;
+                    }
+                    break;
+                }
+                case CallKind::kSetParamBulk: {
+                    if (ctx.chunk) {
+                        uint32_t count = std::min<uint32_t>(dataBytes / sizeof(float), ctx.numParams);
+                        const float* vals = reinterpret_cast<const float*>(ctx.chunk);
+                        for (uint32_t i = 0; i < count; ++i) {
+                            const float v = clamp01(vals[i]);
+                            e->setParameter(e, static_cast<VstInt32>(i), v);
+                            s.params.values[i] = v;
+                        }
+                        fetchAdd64(s.params.version, 1, std::memory_order_acq_rel);
+                        result = static_cast<int64_t>(count);
+                    }
+                    break;
+                }
+                case CallKind::kRefreshParams:
+                    refreshParamSnapshot(ctx);
+                    result = static_cast<int64_t>(ctx.numParams);
+                    break;
+                case CallKind::kString2Param: {
+                    if (index >= 0 && static_cast<uint32_t>(index) < ctx.numParams) {
+                        c.inText[63] = 0;
+                        result = e->dispatcher(e, effString2Parameter, index, 0, c.inText, 0.0f);
+                        if (result != 0) {
+                            float v = clamp01(e->getParameter(e, index));
+                            s.params.values[index] = v;
+                            fetchAdd64(s.params.version, 1, std::memory_order_acq_rel);
+                        }
+                    }
+                    break;
+                }
+                case CallKind::kGetEffectName:
+                case CallKind::kGetVendorString:
+                case CallKind::kGetProductString:
+                case CallKind::kCanDo: {
+                    char buf[128]{};
+                    if (ck == CallKind::kCanDo) {
+                        c.inText[63] = 0;
+                        result = e->dispatcher(e, effCanDo, 0, 0, c.inText, 0.0f);
+                    } else {
+                        VstInt32 op = (ck == CallKind::kGetEffectName)       ? effGetEffectName
+                                      : (ck == CallKind::kGetVendorString)   ? effGetVendorString
+                                                                             : effGetProductString;
+                        e->dispatcher(e, op, 0, 0, buf, 0.0f);
+                        copyCstr(reply, sizeof(reply), buf);
+                        result = 1;
+                    }
+                    break;
+                }
+                case CallKind::kGetVendorVersion:
+                    result = e->dispatcher(e, effGetVendorVersion, 0, 0, nullptr, 0.0f);
+                    break;
+                case CallKind::kGetTailSize:
+                    result = e->dispatcher(e, effGetTailSize, 0, 0, nullptr, 0.0f);
+                    break;
+                case CallKind::kGetParameterProperties: {
+                    VstParameterProperties props{};
+                    result = e->dispatcher(e, effGetParameterProperties, index, 0, &props, 0.0f);
+                    if (result != 0 && ctx.chunk) {
+                        std::memcpy(ctx.chunk, &props, sizeof(props));
+                        outBytes = static_cast<uint32_t>(sizeof(props));
+                        s.chunk.direction = kChunkHelperToHost;
+                        s.chunk.bytes = outBytes;
+                        s.chunk.reqSeq = reqSeq;
+                        s.chunk.doneSeq = reqSeq;
+                    }
+                    break;
+                }
+                case CallKind::kGetVstVersion:
+                    result = e->dispatcher(e, effGetVstVersion, 0, 0, nullptr, 0.0f);
+                    break;
+                case CallKind::kGetPlugCategory:
+                    result = e->dispatcher(e, effGetPlugCategory, 0, 0, nullptr, 0.0f);
+                    break;
+                case CallKind::kEditGetRect: {
+                    void* rectPtr = nullptr;
+                    e->dispatcher(e, effEditGetRect, 0, 0, &rectPtr, 0.0f);
+                    if (rectPtr) {
+                        ERect* r = reinterpret_cast<ERect*>(rectPtr);
+                        s.gui.top = r->top;
+                        s.gui.left = r->left;
+                        s.gui.bottom = r->bottom;
+                        s.gui.right = r->right;
+                        s.gui.width = static_cast<int32_t>(r->right) - static_cast<int32_t>(r->left);
+                        s.gui.height = static_cast<int32_t>(r->bottom) - static_cast<int32_t>(r->top);
+                        fetchOr32(s.gui.flags, kGuiRectValid, std::memory_order_acq_rel);
+                        result32 = s.gui.width;
+                        result = s.gui.height;
+                    }
+                    break;
+                }
+                case CallKind::kEditOpen: {
+                    HWND parent = reinterpret_cast<HWND>(static_cast<uintptr_t>(value));
+                    uint32_t ok = 0;
+                    bool sent = sendGuiCommand(ctx, kGuiCmdOpen, parent, 8000, ok);
+                    if (!sent) {
+                        finalState = kCallError;
+                        appendReply("editor open timeout");
+                        result = 0;
+                    } else if (!ok) {
+                        appendReply("effEditOpen failed");
+                        result = 0;
+                    } else {
+                        result = 1;
+                    }
+                    break;
+                }
+                case CallKind::kEditClose: {
+                    uint32_t ok = 0;
+                    bool sent = sendGuiCommand(ctx, kGuiCmdClose, nullptr, 5000, ok);
+                    fetchAnd32(s.gui.flags, ~static_cast<uint32_t>(kGuiEditorOpen));
+                    result = (sent && ok) ? 1 : 0;
+                    if (!sent) appendReply("editor close timeout");
+                    break;
+                }
+                case CallKind::kEditIdle: {
+                    uint32_t ok = 0;
+                    bool sent = sendGuiCommand(ctx, kGuiCmdIdle, nullptr, 3000, ok);
+                    result = (sent && ok) ? 1 : 0;
+                    break;
+                }
+                case CallKind::kSetBypass:
+                    e->dispatcher(e, effSetBypass, 0, static_cast<VstIntPtr>(value), nullptr, 0.0f);
+                    result = 1;
+                    break;
+                case CallKind::kGetInitialDelay:
+                    result = e->initialDelay;
+                    break;
+                case CallKind::kRawDispatcher: {
+                    if (opcode < 0) {
+                        finalState = kCallError;
+                        appendReply("invalid raw opcode");
+                        break;
+                    }
+                    char buf[160]{};
+                    const bool stringOp =
+                        opcode == effGetEffectName || opcode == effGetVendorString ||
+                        opcode == effGetProductString || opcode == effCanDo ||
+                        opcode == effGetProgramName;
+                    void* ptr = nullptr;
+                    if (stringOp) {
+                        if (ctx.chunk) {
+                            uint32_t n = std::min<uint32_t>(dataBytes, sizeof(buf) - 1);
+                            std::memcpy(buf, ctx.chunk, n);
+                            buf[n] = 0;
+                        }
+                        ptr = buf;
+                    } else if (dataBytes > 0) {
+                        ptr = ctx.chunk;
+                    }
+                    result = e->dispatcher(e, opcode, index, static_cast<VstIntPtr>(value), ptr, opt);
+                    if (stringOp) copyCstr(reply, sizeof(reply), buf);
+                    break;
+                }
+                default:
+                    finalState = kCallError;
+                    appendReply("unknown control kind");
+                    break;
+            }
+        }
+        JPB_SEH_EXCEPT(code) {
+            crashed = true;
+        }
+
+        if (crashed || code != 0) {
+            const uint32_t exc = static_cast<uint32_t>(code);
+            ctx.pluginDead.store(true, std::memory_order_release);
+            ctx.shm->header.pluginCrashed = 1;
+            fetchOr32(ctx.shm->header.status, kStCrashed | kStError, std::memory_order_acq_rel);
+            finalState = kCallCrashed;
+            result = 0;
+            outBytes = 0;
+            char sbuf[64];
+            std::snprintf(sbuf, sizeof(sbuf), "SEH 0x%08lX", static_cast<unsigned long>(exc));
+            appendReply(sbuf);
+        }
+    }
+
+    // publish response
+    c.result = result;
+    c.result32 = result32;
+    c.dataBytes = outBytes;
+    writeCallText(ctx, reply);
+    finishCall(ctx, reqSeq, finalState);
+    (void)opcode;
+    (void)dataBytes;
+    (void)opt;
+    (void)value;
+    (void)index;
+}
+
+// ---------------------------------------------------------------------------
+//  Probe mode
+// ---------------------------------------------------------------------------
+struct ProbeResult {
+    bool ok = false;
+    bool crash = false;
+    std::string error;
+    std::string arch;
+    std::string dll;
+    std::string name;
+    std::string vendor;
+    std::string product;
+    std::string category;
+    int32_t plugCategory = 0;
+    int32_t uniqueID = 0;
+    int32_t version = 0;
+    int32_t vendorVersion = 0;
+    int32_t numParams = 0;
+    int32_t numPrograms = 0;
+    int32_t numInputs = 0;
+    int32_t numOutputs = 0;
+    uint32_t flags = 0;
+    int32_t initialDelay = 0;
+    int32_t tailSize = 0;
+    int32_t vstVersion = 0;
+    bool hasEditor = false;
+    bool isSynth = false;
+    bool canReplacing = false;
+    bool canDouble = false;
+};
+
+static std::string g_probeDirAnsi;
+
+inline VstIntPtr JPB_VST_CALLBACK probeAudioMaster(AEffect* effect, VstInt32 opcode, VstInt32 index,
+                                                    VstIntPtr value, void* ptr, float opt) {
+    (void)effect;
+    (void)index;
+    (void)value;
+    (void)opt;
+    switch (opcode) {
+        case audioMasterVersion: return 2400;
+        case audioMasterIdle: return 0;
+        case audioMasterGetTime: return 0;
+        case audioMasterGetSampleRate: return 48000;
+        case audioMasterGetBlockSize: return 1024;
+        case audioMasterGetCurrentProcessLevel: return kVstProcessLevelRealtime;
+        case audioMasterGetLanguage: return kVstLangEnglish;
+        case audioMasterGetVendorString:
+            if (ptr) copyCstr(static_cast<char*>(ptr), 64, "JasonPark Bridge Probe");
+            return 1;
+        case audioMasterGetProductString:
+            if (ptr) copyCstr(static_cast<char*>(ptr), 64, "JasonPark Bridge Probe");
+            return 1;
+        case audioMasterGetVendorVersion: return 1000;
+        case audioMasterCanDo:
+            return canDoSupported(static_cast<const char*>(ptr)) ? 1 : 0;
+        case audioMasterGetDirectory:
+            return reinterpret_cast<VstIntPtr>(g_probeDirAnsi.c_str());
+        default: return 0;
+    }
+}
+
+inline std::string probeJson(const ProbeResult& r) {
+    std::string j;
+    j.reserve(1024);
+    j += "{";
+    j += std::string("\"ok\":") + (r.ok ? "true" : "false") + ",";
+    j += std::string("\"crash\":") + (r.crash ? "true" : "false") + ",";
+    j += "\"arch\":\"" + jsonEscape(r.arch) + "\",";
+    j += "\"dll\":\"" + jsonEscape(r.dll) + "\",";
+    j += "\"name\":\"" + jsonEscape(r.name) + "\",";
+    j += "\"vendor\":\"" + jsonEscape(r.vendor) + "\",";
+    j += "\"product\":\"" + jsonEscape(r.product) + "\",";
+    j += "\"category\":\"" + jsonEscape(r.category) + "\",";
+    j += "\"plugCategory\":" + std::to_string(r.plugCategory) + ",";
+    j += "\"uniqueID\":" + std::to_string(r.uniqueID) + ",";
+    j += "\"version\":" + std::to_string(r.version) + ",";
+    j += "\"vendorVersion\":" + std::to_string(r.vendorVersion) + ",";
+    j += "\"numParams\":" + std::to_string(r.numParams) + ",";
+    j += "\"numPrograms\":" + std::to_string(r.numPrograms) + ",";
+    j += "\"numInputs\":" + std::to_string(r.numInputs) + ",";
+    j += "\"numOutputs\":" + std::to_string(r.numOutputs) + ",";
+    j += "\"flags\":" + std::to_string(r.flags) + ",";
+    j += "\"initialDelay\":" + std::to_string(r.initialDelay) + ",";
+    j += "\"tailSize\":" + std::to_string(r.tailSize) + ",";
+    j += "\"vstVersion\":" + std::to_string(r.vstVersion) + ",";
+    j += std::string("\"hasEditor\":") + (r.hasEditor ? "true" : "false") + ",";
+    j += std::string("\"isSynth\":") + (r.isSynth ? "true" : "false") + ",";
+    j += std::string("\"canReplacing\":") + (r.canReplacing ? "true" : "false") + ",";
+    j += std::string("\"canDouble\":") + (r.canDouble ? "true" : "false") + ",";
+    j += "\"error\":\"" + jsonEscape(r.error) + "\"";
+    j += "}";
+    return j;
+}
+
+struct ProbeRawMeta {
+    char name[64];
+    char vendor[96];
+    char product[96];
+    int64_t vendorVersion;
+    int64_t category;
+    int64_t tailSize;
+    int64_t vstVersion;
+    int64_t numParams;
+    int64_t numPrograms;
+    int64_t numInputs;
+    int64_t numOutputs;
+    int64_t uniqueID;
+    int64_t version;
+    int64_t initialDelay;
+    uint32_t flags;
+    bool canReplacing;
+    bool canDouble;
+};
+
+inline bool sehProbeReadMeta(AEffect* eff, ProbeRawMeta& out, DWORD& code) {
+    code = 0;
+    bool ok = true;
+    JPB_SEH_TRY {
+        eff->dispatcher(eff, effOpen, 0, 0, nullptr, 0.0f);
+        eff->dispatcher(eff, effGetEffectName, 0, 0, out.name, 0.0f);
+        eff->dispatcher(eff, effGetVendorString, 0, 0, out.vendor, 0.0f);
+        eff->dispatcher(eff, effGetProductString, 0, 0, out.product, 0.0f);
+        out.vendorVersion = eff->dispatcher(eff, effGetVendorVersion, 0, 0, nullptr, 0.0f);
+        out.category = eff->dispatcher(eff, effGetPlugCategory, 0, 0, nullptr, 0.0f);
+        out.tailSize = eff->dispatcher(eff, effGetTailSize, 0, 0, nullptr, 0.0f);
+        out.vstVersion = eff->dispatcher(eff, effGetVstVersion, 0, 0, nullptr, 0.0f);
+        out.numParams = eff->numParams;
+        out.numPrograms = eff->numPrograms;
+        out.numInputs = eff->numInputs;
+        out.numOutputs = eff->numOutputs;
+        out.uniqueID = eff->uniqueID;
+        out.version = eff->version;
+        out.initialDelay = eff->initialDelay;
+        out.flags = static_cast<uint32_t>(eff->flags);
+        out.canReplacing = eff->processReplacing != nullptr;
+        out.canDouble = eff->processDoubleReplacing != nullptr &&
+                        (eff->flags & effFlagsCanDoubleReplacing) != 0;
+        eff->dispatcher(eff, effClose, 0, 0, nullptr, 0.0f);
+    }
+    JPB_SEH_EXCEPT(code) { ok = false; }
+    return ok && code == 0;
+}
+
+inline ProbeResult runProbeBody(const std::wstring& dllPath) {
+    ProbeResult r;
+    r.dll = wideToUtf8(dllPath);
+#if defined(JPB_HELPER_X64)
+    r.arch = "x64";
+#else
+    r.arch = "x86";
+#endif
+    std::wstring dir = directoryOf(dllPath);
+    g_probeDirAnsi = wideToAnsi(dir);
+    SetDllDirectoryW(dir.c_str());
+
+    DWORD code = 0;
+    HMODULE mod = sehLoadLibraryW(dllPath.c_str(), code);
+    if (code != 0) {
+        r.crash = true;
+        r.error = formatSeh(code);
+        return r;
+    }
+    if (!mod) {
+        r.error = "LoadLibrary failed (error " + std::to_string(GetLastError()) + ")";
+        return r;
+    }
+
+    FARPROC procRaw = GetProcAddress(mod, "VSTPluginMain");
+    if (!procRaw) procRaw = GetProcAddress(mod, "main");
+    if (!procRaw) {
+        r.error = "VSTPluginMain / main export not found";
+        FreeLibrary(mod);
+        return r;
+    }
+    VstPluginMainProc proc = nullptr;
+    std::memcpy(&proc, &procRaw, sizeof(proc));
+
+    AEffect* eff = sehCallEntry(proc, probeAudioMaster, code);
+    if (code != 0) {
+        r.crash = true;
+        r.error = formatSeh(code);
+        FreeLibrary(mod);
+        return r;
+    }
+    if (!eff || eff->magic != kEffectMagic || !eff->dispatcher) {
+        r.error = "VSTPluginMain returned an invalid AEffect";
+        FreeLibrary(mod);
+        return r;
+    }
+
+    // Read metadata inside SEH (POD-only helper)
+    ProbeRawMeta raw{};
+    if (!sehProbeReadMeta(eff, raw, code)) {
+        r.crash = true;
+        r.error = formatSeh(code);
+        FreeLibrary(mod);
+        return r;
+    }
+    raw.name[sizeof(raw.name) - 1] = 0;
+    raw.vendor[sizeof(raw.vendor) - 1] = 0;
+    raw.product[sizeof(raw.product) - 1] = 0;
+
+    r.name = ansiToUtf8(raw.name);
+    if (r.name.empty()) r.name = fileStemUtf8(dllPath);
+    r.vendor = ansiToUtf8(raw.vendor);
+    if (r.vendor.empty()) r.vendor = "Unknown";
+    r.product = ansiToUtf8(raw.product);
+    r.plugCategory = static_cast<int32_t>(raw.category);
+    r.isSynth = (raw.flags & static_cast<uint32_t>(effFlagsIsSynth)) != 0 ||
+                r.plugCategory == kPlugCategSynth;
+    r.category = vst3CategoriesFromVst2(r.plugCategory, r.isSynth);
+    r.uniqueID = static_cast<int32_t>(raw.uniqueID);
+    r.version = static_cast<int32_t>(raw.version);
+    r.vendorVersion = static_cast<int32_t>(raw.vendorVersion);
+    r.numParams = static_cast<int32_t>(raw.numParams);
+    r.numPrograms = static_cast<int32_t>(raw.numPrograms);
+    r.numInputs = static_cast<int32_t>(raw.numInputs);
+    r.numOutputs = static_cast<int32_t>(raw.numOutputs);
+    r.flags = raw.flags;
+    r.initialDelay = static_cast<int32_t>(raw.initialDelay);
+    r.tailSize = static_cast<int32_t>(raw.tailSize);
+    r.vstVersion = static_cast<int32_t>(raw.vstVersion);
+    r.hasEditor = (raw.flags & static_cast<uint32_t>(effFlagsHasEditor)) != 0;
+    r.canReplacing = raw.canReplacing;
+    r.canDouble = raw.canDouble;
+    r.ok = true;
+
+    FreeLibrary(mod);
+    return r;
+}
+
+struct ProbeWatchdog {
+    std::atomic<bool> done{false};
+    DWORD timeoutMs = kProbeTimeoutMs;
+};
+
+inline DWORD WINAPI probeWatchdogProc(LPVOID param) {
+    ProbeWatchdog* wd = reinterpret_cast<ProbeWatchdog*>(param);
+    const ULONGLONG start = GetTickCount64();
+    while (!wd->done.load(std::memory_order_acquire)) {
+        if (GetTickCount64() - start >= wd->timeoutMs) {
+            // Hard kill: the probe process exists only for this DLL.
+            TerminateProcess(GetCurrentProcess(), 5);
+            return 0;
+        }
+        Sleep(20);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Wide command-line parsing
+// ---------------------------------------------------------------------------
+struct Args {
+    bool probe = false;
+    std::wstring shmName;
+    std::wstring reqEventName;
+    std::wstring ackEventName;
+    std::wstring dllPath;
+    uint32_t parentPid = 0;
+    uint32_t timeoutMs = kProbeTimeoutMs;
+};
+
+inline bool parseArgs(Args& a) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return false;
+    for (int i = 1; i < argc; ++i) {
+        std::wstring s = argv[i];
+        auto next = [&](std::wstring& out) -> bool {
+            if (i + 1 >= argc) return false;
+            out = argv[++i];
+            return true;
+        };
+        if (s == L"--probe") a.probe = true;
+        else if (s == L"--shm") { if (!next(a.shmName)) return false; }
+        else if (s == L"--req") { if (!next(a.reqEventName)) return false; }
+        else if (s == L"--ack") { if (!next(a.ackEventName)) return false; }
+        else if (s == L"--dll") { if (!next(a.dllPath)) return false; }
+        else if (s == L"--parent-pid") {
+            std::wstring v;
+            if (!next(v)) return false;
+            a.parentPid = static_cast<uint32_t>(_wtoi(v.c_str()));
+        } else if (s == L"--timeout") {
+            std::wstring v;
+            if (!next(v)) return false;
+            a.timeoutMs = static_cast<uint32_t>(_wtoi(v.c_str()));
+            if (a.timeoutMs < 100) a.timeoutMs = 100;
+        }
+    }
+    LocalFree(argv);
+    if (a.dllPath.empty()) return false;
+    if (!a.probe && (a.shmName.empty() || a.reqEventName.empty() || a.ackEventName.empty())) {
+        // Allow Probe64 to be launched as a helper without --probe? No: helper
+        // mode always requires shm arguments.
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Helper mode entry
+// ---------------------------------------------------------------------------
+inline int runHelperMode(const Args& args) {
+    HelperContext ctx;
+    ctx.dllPath = args.dllPath;
+    g_ctx = &ctx;
+
+    ctx.shmMapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, args.shmName.c_str());
+    if (!ctx.shmMapping) return 1;
+    ctx.shm = static_cast<SharedState*>(
+        MapViewOfFile(ctx.shmMapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(SharedState)));
+    if (!ctx.shm) return 1;
+    if (!validateSharedState(*ctx.shm)) return 1;
+
+    std::wstring chunkName = args.shmName + L"_chunk";
+    ctx.chunkMapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, chunkName.c_str());
+    if (ctx.chunkMapping) {
+        ctx.chunk = static_cast<uint8_t*>(
+            MapViewOfFile(ctx.chunkMapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kChunkCapacity));
+    }
+
+    std::wstring audioReqName = args.shmName + L"_areq";
+    std::wstring audioAckName = args.shmName + L"_aack";
+    std::wstring guiReqName = args.shmName + L"_greq";
+
+    ctx.reqEvent = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, args.reqEventName.c_str());
+    ctx.ackEvent = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, args.ackEventName.c_str());
+    ctx.audioReqEvent = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, audioReqName.c_str());
+    ctx.audioAckEvent = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, audioAckName.c_str());
+    ctx.guiReqEvent = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, guiReqName.c_str());
+
+    if (!ctx.reqEvent || !ctx.ackEvent || !ctx.audioReqEvent || !ctx.audioAckEvent) return 1;
+
+    // Parent watchdog handle: when the DAW dies this handle becomes signaled.
+    ctx.parentProcess = OpenProcess(SYNCHRONIZE, FALSE, args.parentPid);
+    if (!ctx.parentProcess && args.parentPid != 0) {
+        // Parent already gone -> do not start an orphan helper.
+        return 2;
+    }
+
+    ctx.stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ctx.audioStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ctx.guiWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    ctx.guiDoneEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    SharedState& s = *ctx.shm;
+    s.header.helperPid = static_cast<uint32_t>(GetCurrentProcessId());
+    s.header.bootTickMs = GetTickCount64();
+    store64(s.header.heartbeat, 0, std::memory_order_relaxed);
+    store32(s.header.state, kStateLoading, std::memory_order_release);
+
+    // GUI + audio threads exist even if loading fails, so control RPCs that
+    // arrive while the plug-in is failing get quick answers.
+    ctx.guiThread = CreateThread(nullptr, 0, guiThreadProc, &ctx, 0, nullptr);
+
+    std::string err;
+    bool crash = false;
+    bool loaded = loadPlugin(ctx, err, crash);
+
+    if (!loaded) {
+        std::string msg = err.empty() ? "plug-in load failed" : err;
+        writeCallText(ctx, msg.c_str());
+        if (crash) {
+            s.header.pluginCrashed = 1;
+            fetchOr32(s.header.status, kStCrashed | kStError, std::memory_order_acq_rel);
+        }
+        fetchOr32(s.header.status, kStError, std::memory_order_acq_rel);
+        store32(s.header.state, kStateFailed, std::memory_order_release);
+        ctx.pluginDead.store(true, std::memory_order_release);
+        if (ctx.ackEvent) SetEvent(ctx.ackEvent);  // wake host waiting for init
+    } else {
+        store32(s.header.state, kStateReady, std::memory_order_release);
+        if (ctx.ackEvent) SetEvent(ctx.ackEvent);
+        ctx.audioThread = CreateThread(nullptr, 0, audioThreadProc, &ctx, 0, nullptr);
+    }
+
+    // ---- control loop + parent watchdog + heartbeat -----------------------
+    HANDLE waitHandles[3] = {ctx.reqEvent, ctx.stopEvent, ctx.parentProcess};
+    const int handleCount = ctx.parentProcess ? 3 : 2;
+    if (ctx.parentProcess) {
+        waitHandles[0] = ctx.reqEvent;
+        waitHandles[1] = ctx.stopEvent;
+        waitHandles[2] = ctx.parentProcess;
+    } else {
+        waitHandles[0] = ctx.reqEvent;
+        waitHandles[1] = ctx.stopEvent;
+    }
+
+    bool parentGone = false;
+    for (;;) {
+        DWORD w = WaitForMultipleObjects(static_cast<DWORD>(handleCount), waitHandles, FALSE, 500);
+        if (w == WAIT_TIMEOUT) {
+            store64(s.header.heartbeat, GetTickCount64() - s.header.bootTickMs,
+                    std::memory_order_relaxed);
+            continue;
+        }
+        if (w == WAIT_OBJECT_0 + 1) break;  // explicit stop
+        if (ctx.parentProcess && w == WAIT_OBJECT_0 + 2) {
+            parentGone = true;
+            break;
+        }
+        if (w == WAIT_OBJECT_0) {
+            serviceControlRequest(ctx);
+            if (ctx.shutdown.load(std::memory_order_acquire)) break;
+        }
+    }
+    (void)parentGone;
+
+    // ---- shutdown ---------------------------------------------------------
+    fetchOr32(s.header.status, kStShuttingDown, std::memory_order_acq_rel);
+    ctx.shutdown.store(true, std::memory_order_release);
+    SetEvent(ctx.stopEvent);
+    if (ctx.audioStopEvent) SetEvent(ctx.audioStopEvent);
+
+    if (ctx.audioThread) {
+        WaitForSingleObject(ctx.audioThread, 2000);
+        CloseHandle(ctx.audioThread);
+    }
+    if (ctx.guiThread) {
+        // gui thread waits on stopEvent too; give it time to close editor
+        WaitForSingleObject(ctx.guiThread, 3000);
+        if (WaitForSingleObject(ctx.guiThread, 0) != WAIT_OBJECT_0) {
+            ctx.guiCommand.store(kGuiCmdQuit);
+            SetEvent(ctx.guiWakeEvent);
+            WaitForSingleObject(ctx.guiThread, 2000);
+        }
+        CloseHandle(ctx.guiThread);
+    }
+
+    if (ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
+        DWORD code = 0;
+        AEffect* e = ctx.effect;
+        if (e->dispatcher) sehDispatchVoid(e, effClose, 0, 0, nullptr, 0.0f, code);
+        ctx.effect = nullptr;
+    }
+    if (ctx.pluginModule) {
+        FreeLibrary(ctx.pluginModule);
+        ctx.pluginModule = nullptr;
+    }
+
+    store32(s.header.state, kStateClosed, std::memory_order_release);
+
+    if (ctx.chunk) UnmapViewOfFile(ctx.chunk);
+    if (ctx.chunkMapping) CloseHandle(ctx.chunkMapping);
+    if (ctx.shm) UnmapViewOfFile(ctx.shm);
+    if (ctx.shmMapping) CloseHandle(ctx.shmMapping);
+    if (ctx.reqEvent) CloseHandle(ctx.reqEvent);
+    if (ctx.ackEvent) CloseHandle(ctx.ackEvent);
+    if (ctx.audioReqEvent) CloseHandle(ctx.audioReqEvent);
+    if (ctx.audioAckEvent) CloseHandle(ctx.audioAckEvent);
+    if (ctx.guiReqEvent) CloseHandle(ctx.guiReqEvent);
+    if (ctx.parentProcess) CloseHandle(ctx.parentProcess);
+    if (ctx.stopEvent) CloseHandle(ctx.stopEvent);
+    if (ctx.audioStopEvent) CloseHandle(ctx.audioStopEvent);
+    if (ctx.guiWakeEvent) CloseHandle(ctx.guiWakeEvent);
+    if (ctx.guiDoneEvent) CloseHandle(ctx.guiDoneEvent);
+    g_ctx = nullptr;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Entry point shared by main_helper32.cpp and main_probe64.cpp
+// ---------------------------------------------------------------------------
+inline int runHelperMain() {
+    Args args;
+    if (!parseArgs(args)) {
+        std::fputs("{\"ok\":false,\"crash\":false,\"error\":\"invalid arguments\"}\n", stdout);
+        return 64;
+    }
+    if (args.probe) {
+        ProbeWatchdog wd;
+        wd.timeoutMs = args.timeoutMs;
+        HANDLE th = CreateThread(nullptr, 0, probeWatchdogProc, &wd, 0, nullptr);
+        ProbeResult r = runProbeBody(args.dllPath);
+        wd.done.store(true, std::memory_order_release);
+        if (th) {
+            WaitForSingleObject(th, 200);
+            CloseHandle(th);
+        }
+        const std::string out = probeJson(r);
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+        if (r.ok) return 0;
+        return r.crash ? 3 : 4;
+    }
+    return runHelperMode(args);
+}
+
+}  // namespace jpb::helper
