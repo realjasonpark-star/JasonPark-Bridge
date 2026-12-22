@@ -1,0 +1,14 @@
+name: Build JasonPark Bridge
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: ./ci/build_bridge.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JasonPark_Bridge_Windows_x64
+          path: dist/JasonPark_Bridge_Windows_x64.zip
+          if-no-files-found: error
