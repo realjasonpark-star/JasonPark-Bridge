@@ -1,4 +1,4 @@
-# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지 (v1.2)
+# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지 (v1.2.1)
 
 Windows 전용 VST2(2.4) 브릿지 유틸리티입니다. 32비트(x86) 또는 64비트(x64) VST2 `.dll`을
 **VST 3.8.0(64비트) 단일 파일 `.vst3`** 로 감싸서 최신 DAW(Cubase 13+ 등)에서 불러올 수 있게 합니다.
@@ -199,6 +199,35 @@ VST 3 SDK는 `FetchContent`로 `steinbergmedia/vst3sdk` 태그 `v3.8.0_build_66`
   래퍼는 플러그인이 실제로 쓰는 입력 채널(0..`numInputs`)만 공유메모리로 복사하고(초과 호스트 채널 복사 제거), 출력도 호스트 채널 범위만 복사합니다.
 - **주의**: 프로토콜 레이아웃이 바뀌어(1.0 → 1.1, 877,696 → 877,824바이트) v1.1 헬퍼/래퍼와 섞어 쓸 수 없습니다.
   새 빌더로 브릿지를 다시 생성(또는 새 `Helper32`를 사용)해야 합니다.
+
+## 6-B. 치명적 크래시 수정 (v1.2.1 — Cubase 13.0.30 실측 덤프 기반)
+
+Cubase 13에서 32비트 신스(`Memorymoon`/`Sylenth1`/`reFX Nexus`)를 올리면 `backend ready` 직후
+Cubase 본체가 `0xC0000005`(DEP 실행 위반, `RIP=0` 또는 해제된 힙 주소)로 크래시하던 문제의 수정입니다.
+
+- **[치명] `BridgePlugView` 초기 refcount 0 → 1**: VST3/COM 규약상 `createView()`가 돌려준 객체는
+  호출자 몫의 참조 1개를 이미 가진 상태여야 합니다(`FObject`/`CPluginView`와 동일).
+  초기값이 0이면 호스트가 `addRef()`+`release()`를 한 번 하는 순간 `delete this`가 실행되어
+  호스트가 들고 있던 `IPlugView*`가 댕글링 포인터가 되고, 이후 가상함수 호출(슬롯 `+0x68` = `canResize` 등)이
+  해제된 힙(할당기 free-list)이나 `0`으로 점프해 Cubase 본체가 DEP 크래시를 일으켰습니다. `queryInterface`도
+  `FUnknown::iid`를 지원하고 실패 시 `*obj=nullptr`를 보장합니다.
+- **[치명] `BridgePluginFactory` 수명**: 팩토리가 `release()`로 해제될 때 전역 `g_factory`를 `nullptr`로
+  지우지 않아 다음 `GetPluginFactory()`가 해제된 메모리의 `addRef()`를 호출할 수 있었습니다(SDK `CPluginFactory`와 동일하게 수정).
+- **[치명·스레드] 호스트 콜백을 UI 스레드에서만 호출**:
+  - `restartComponent(kParamTitlesChanged|kParamValuesChanged)`를 백엔드 로딩(`setupProcessing`/`setActive`/`getState`
+    스레드)에서 바로 호출하던 것을 제거하고, 호스트 UI 스레드에서 생성한 숨은 message-only 창(`JasonParkBridgeUiPump`)으로
+    `PostMessage`하여 **호스트 메시지 루프가 도는 UI 스레드에서** 호출되게 했습니다.
+  - 모니터 스레드가 `performEdit`/`beginEdit`/`endEdit`/`IPlugFrame::resizeView`를 직접 호출하던 것도 같은 창을 통해
+    UI 스레드로 위임합니다(`BridgePlugView`는 lock + addRef로 수명 보호). Cubase 13의 플러그인 창/Quick Controls UI는
+    다른 스레드에서의 콜백을 견디지 못합니다.
+- **진단 로그 보강**: `setupProcessing` / `setActive` / `process: first block` / `midi in: first event` /
+  `createView` / `attached(editOpen)` / `removed` / `getState` / `setState` / `restartComponent` / `resizeView`,
+  그리고 컨트롤 RPC 실패·타임아웃(`control call TIMEOUT`)을 기록합니다. 헬퍼는 `mainsChanged`,
+  `audio: first block`(피크값), `audio: first midi event`, `audio: plug-in SEH crash`를 기록합니다.
+- **에디터 열기 타임아웃 정리**: 헬퍼의 `effEditOpen` 대기를 8초 → 4초로 줄여 호스트 컨트롤 타임아웃(5초)보다
+  먼저 응답하도록 했습니다(에디터 초기화가 느린 플러그인이 브릿지 전체를 `faulted`로 만들지 않도록).
+- **중요**: 래퍼와 헬퍼 바이너리가 함께 바뀌었으므로 새 zip의 **Builder로 `.vst3`를 다시 생성**하고
+  같은 폴더의 `JasonParkBridgeHelper32.exe`도 새것으로 교체해야 합니다.
 
 ## 7. 호환성 수정 요약 (v1.1)
 

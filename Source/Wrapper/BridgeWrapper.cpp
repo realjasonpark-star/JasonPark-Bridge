@@ -664,10 +664,16 @@ struct HelperClient {
             if (exited.load(std::memory_order_acquire) || crashed.load(std::memory_order_acquire)) {
                 faulted.store(true, std::memory_order_release);
                 lastError = "plug-in / helper crashed";
+                JPB_LOG("wrapper", "control call failed: kind=%u index=%d (helper exited=%d crashed=%d)",
+                        static_cast<unsigned>(kind), static_cast<int>(index),
+                        exited.load() ? 1 : 0, crashed.load() ? 1 : 0);
             } else {
                 recordControlTimeout(*shm);
                 faulted.store(true, std::memory_order_release);
                 lastError = "control call timed out";
+                JPB_LOG("wrapper", "control call TIMEOUT: kind=%u index=%d opt=%.3f after %u ms -> faulted",
+                        static_cast<unsigned>(kind), static_cast<int>(index), static_cast<double>(opt),
+                        ctrlTimeoutMs);
             }
             ReleaseSRWLockExclusive(&callLock);
             return false;
@@ -693,11 +699,15 @@ struct HelperClient {
             faulted.store(true, std::memory_order_release);
             crashed.store(true, std::memory_order_release);
             lastError = "plug-in crashed";
+            JPB_LOG("wrapper", "control call kind=%u index=%d -> plug-in crashed in helper",
+                    static_cast<unsigned>(kind), static_cast<int>(index));
             return false;
         }
         if (state == kCallTimeout) {
             faulted.store(true, std::memory_order_release);
             lastError = "plug-in timeout";
+            JPB_LOG("wrapper", "control call kind=%u index=%d -> plug-in timeout in helper",
+                    static_cast<unsigned>(kind), static_cast<int>(index));
             return false;
         }
         return true;
@@ -890,17 +900,20 @@ public:
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (!obj) return kInvalidArgument;
-        if (std::memcmp(iid, IPlugView::iid, sizeof(TUID)) == 0) {
-            *obj = this;
+        if (FUnknownPrivate::iidEqual(iid, FUnknown::iid) ||
+            FUnknownPrivate::iidEqual(iid, IPlugView::iid)) {
             addRef();
+            *obj = static_cast<IPlugView*>(this);
             return kResultOk;
         }
         *obj = nullptr;
         return kNoInterface;
     }
-    uint32 PLUGIN_API addRef() override { return static_cast<uint32>(++mRefCount); }
+    uint32 PLUGIN_API addRef() override {
+        return static_cast<uint32>(mRefCount.fetch_add(1, std::memory_order_acq_rel) + 1);
+    }
     uint32 PLUGIN_API release() override {
-        const uint32 r = static_cast<uint32>(--mRefCount);
+        const uint32 r = static_cast<uint32>(mRefCount.fetch_sub(1, std::memory_order_acq_rel) - 1);
         if (r == 0) delete this;
         return r;
     }
@@ -956,7 +969,13 @@ private:
         if (mFrame) mFrame->release();
         mFrame = nullptr;
     }
-    std::atomic<uint32> mRefCount{0};
+    // A newly created VST3 object carries one reference for the caller (same
+    // convention as Steinberg::FObject / CPluginView). Starting the count at 0
+    // made the first addRef()+release() pair (e.g. a host smart-pointer or
+    // queryInterface cycle) delete the view while the host still owned the
+    // pointer returned by createView() -> dangling IPlugView* -> Cubase 13
+    // crashed in its Plug-in Window UI (vtable call into freed memory).
+    std::atomic<uint32> mRefCount{1};
     BridgeComponent* mComp = nullptr;
     IPlugFrame* mFrame = nullptr;
     ViewRect mRect{0, 0, 480, 320};
@@ -1003,6 +1022,7 @@ public:
     tresult processChunk(ProcessData& data);
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+        if (obj) *obj = nullptr;  // SingleComponentEffect leaves *obj untouched for IConnectionPoint::iid
         return SingleComponentEffect::queryInterface(iid, obj);
     }
     REFCOUNT_METHODS(SingleComponentEffect)
@@ -1014,6 +1034,8 @@ public:
     void viewRemoved(BridgePlugView* view);
     bool viewNeedsInitialRect(int& w, int& h);
     bool editKey(bool down, char16 c, int16 keyCode, int16 modifiers);
+    // Called from host UI-thread entry points (createView / IPlugView methods).
+    void onUiThreadCall();
 
     // ---- helper / IPC operations ----
     bool editOpen(void* parent);
@@ -1090,9 +1112,25 @@ private:
 
     // view + monitor
     std::atomic<BridgePlugView*> mActiveView{nullptr};
+    SRWLOCK mViewLock = SRWLOCK_INIT;
     HANDLE mMonitorThread = nullptr;
     HANDLE mMonitorStop = nullptr;
     std::atomic<bool> mTerminating{false};
+
+    // UI-thread dispatcher (host callbacks must be delivered on the host UI
+    // thread - Cubase 13's plug-in window / Quick Controls UI is not thread safe)
+    std::atomic<HWND> mUiHwnd{nullptr};
+    DWORD mUiThreadId = 0;
+    std::atomic<bool> mUiPumpPosted{false};
+    std::atomic<uint32_t> mPendingRestartFlags{0};
+    std::atomic<int32_t> mPendingResizeW{0};
+    std::atomic<int32_t> mPendingResizeH{0};
+    std::atomic<bool> mPendingResize{false};
+
+    // one-shot diagnostics
+    std::atomic<bool> mLoggedFirstProcess{false};
+    std::atomic<bool> mLoggedFirstMidi{false};
+    std::atomic<bool> mLoggedFirstParamStr{false};
 
     // ---- helpers ----
     void markParamDirty(uint32_t tag) {
@@ -1146,6 +1184,16 @@ private:
     void monitorLoop();
     void notifyViewResize(int32_t w, int32_t h);
     void finishStateUpdate(const std::vector<float>& vals);
+
+    // UI-thread dispatch helpers
+    static LRESULT CALLBACK uiPumpWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    void ensureUiPumpWindow();
+    void destroyUiPumpWindow();
+    void scheduleUiPump();
+    void pumpUiWork();
+    void flushPendingRestart();
+    void applyPendingResize();
+    void requestRestartComponent(uint32_t flags);
 };
 
 // ---------------------------------------------------------------------------
@@ -1181,6 +1229,7 @@ BridgeComponent::~BridgeComponent() {
         if (mMode == Mode::kHelper) mHelper.stop();
         if (mMode == Mode::kInProcess) unloadInProcess();
     }
+    destroyUiPumpWindow();
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,10 +1278,146 @@ void BridgeComponent::drainUiNotify() {
     }
 }
 
+// ---------------------------------------------------------------------------
+//  UI-thread dispatcher
+//
+//  IComponentHandler::beginEdit / performEdit / endEdit / restartComponent and
+//  IPlugFrame::resizeView must be called on the host's UI thread. The monitor
+//  thread only queues work; delivery happens from a hidden message-only window
+//  created on the host UI thread (first createView / IPlugView call), so the
+//  host's own message loop runs our pump back on that same thread.
+// ---------------------------------------------------------------------------
+static constexpr UINT kUiPumpMsg = WM_APP + 0x4A50;
+static constexpr UINT kUiDestroyMsg = WM_APP + 0x4A51;
+
+LRESULT CALLBACK BridgeComponent::uiPumpWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* comp = reinterpret_cast<BridgeComponent*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case kUiPumpMsg:
+            if (comp) {
+                comp->mUiPumpPosted.store(false, std::memory_order_release);
+                comp->pumpUiWork();
+            }
+            return 0;
+        case kUiDestroyMsg:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_NCDESTROY:
+            if (comp) {
+                HWND expected = hwnd;
+                comp->mUiHwnd.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                comp->mUiThreadId = 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+void BridgeComponent::ensureUiPumpWindow() {
+    if (mUiHwnd.load(std::memory_order_acquire)) return;
+    static std::once_flag classOnce;
+    std::call_once(classOnce, [] {
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&BridgeComponent::uiPumpWndProc), &self);
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = &BridgeComponent::uiPumpWndProc;
+        wc.hInstance = self;
+        wc.lpszClassName = L"JasonParkBridgeUiPump";
+        RegisterClassW(&wc);  // ok if already registered by another instance
+    });
+    HWND h = CreateWindowExW(0, L"JasonParkBridgeUiPump", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                             nullptr, nullptr);
+    if (h) {
+        SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        mUiThreadId = GetCurrentThreadId();
+        mUiHwnd.store(h, std::memory_order_release);
+        JPB_LOG("wrapper", "ui pump window created (tid=%lu)",
+                static_cast<unsigned long>(mUiThreadId));
+    } else {
+        JPB_LOG("wrapper", "ui pump window creation failed err=%lu",
+                static_cast<unsigned long>(GetLastError()));
+    }
+}
+
+void BridgeComponent::destroyUiPumpWindow() {
+    HWND h = mUiHwnd.exchange(nullptr, std::memory_order_acq_rel);
+    if (!h) return;
+    const DWORD uiTid = mUiThreadId;
+    mUiThreadId = 0;
+    if (GetCurrentThreadId() == uiTid) {
+        SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+        DestroyWindow(h);
+    } else {
+        PostMessageW(h, kUiDestroyMsg, 0, 0);
+    }
+}
+
+void BridgeComponent::scheduleUiPump() {
+    HWND h = mUiHwnd.load(std::memory_order_acquire);
+    if (!h) return;  // no UI entry yet: work stays queued until the host calls createView
+    if (!mUiPumpPosted.exchange(true, std::memory_order_acq_rel))
+        PostMessageW(h, kUiPumpMsg, 0, 0);
+}
+
+void BridgeComponent::flushPendingRestart() {
+    const uint32_t flags = mPendingRestartFlags.exchange(0, std::memory_order_acq_rel);
+    if (flags == 0) return;
+    IComponentHandler* handler = getComponentHandler();
+    if (!handler) {
+        mPendingRestartFlags.fetch_or(flags, std::memory_order_acq_rel);
+        return;
+    }
+    JPB_LOG("wrapper", "restartComponent(0x%X) -> host (ui thread)", flags);
+    handler->restartComponent(static_cast<int32>(flags));
+}
+
+void BridgeComponent::applyPendingResize() {
+    if (!mPendingResize.exchange(false, std::memory_order_acq_rel)) return;
+    const int32_t w = mPendingResizeW.load(std::memory_order_acquire);
+    const int32_t h = mPendingResizeH.load(std::memory_order_acquire);
+    if (w <= 0 || h <= 0) return;
+    BridgePlugView* v = nullptr;
+    AcquireSRWLockShared(&mViewLock);
+    v = mActiveView.load(std::memory_order_acquire);
+    if (v) v->addRef();
+    ReleaseSRWLockShared(&mViewLock);
+    if (v) {
+        JPB_LOG("wrapper", "resizeView(%d x %d) -> host (ui thread)", static_cast<int>(w),
+                static_cast<int>(h));
+        v->requestHostResize(w, h);
+        v->release();
+    }
+}
+
+void BridgeComponent::pumpUiWork() {
+    drainUiNotify();
+    flushPendingRestart();
+    applyPendingResize();
+}
+
+void BridgeComponent::onUiThreadCall() {
+    if (mUiThreadId == 0) mUiThreadId = GetCurrentThreadId();
+    ensureUiPumpWindow();
+    scheduleUiPump();
+}
+
+void BridgeComponent::requestRestartComponent(uint32_t flags) {
+    if (!getComponentHandler()) return;
+    mPendingRestartFlags.fetch_or(flags, std::memory_order_acq_rel);
+    JPB_LOG("wrapper", "restartComponent(0x%X) queued for ui thread", flags);
+    scheduleUiPump();
+}
+
 void BridgeComponent::notifyViewResize(int32_t w, int32_t h) {
     if (w <= 0 || h <= 0) return;
-    BridgePlugView* v = mActiveView.load(std::memory_order_acquire);
-    if (v) v->requestHostResize(w, h);
+    mPendingResizeW.store(w, std::memory_order_release);
+    mPendingResizeH.store(h, std::memory_order_release);
+    mPendingResize.store(true, std::memory_order_release);
+    scheduleUiPump();
 }
 
 void BridgeComponent::monitorLoop() {
@@ -1276,7 +1461,6 @@ void BridgeComponent::monitorLoop() {
                 mFaulted = true;
             }
         } else if (mMode == Mode::kInProcess) {
-            drainUiNotify();
             // VST2 editors rely on periodic effEditIdle to refresh their UI.
             // There is no host-side idle callback for in-process x64 DLLs, so
             // drive it from this monitor thread while a view is attached.
@@ -1298,8 +1482,8 @@ void BridgeComponent::monitorLoop() {
                                  mResizeH.load(std::memory_order_acquire));
             }
         }
-        // drain queued notifications for helper mode too
-        if (mMode == Mode::kHelper) drainUiNotify();
+        // Hand all queued host callbacks to the host UI thread (posted message).
+        scheduleUiPump();
     }
 }
 
@@ -1773,10 +1957,13 @@ void BridgeComponent::refreshParameterInfoFromMeta(bool countChanged) {
     if (countChanged || parameters.getParameterCount() != static_cast<int32>(mNumParams)) {
         parameters.removeAll();
         buildParametersFromMeta();
-        if (IComponentHandler* handler = getComponentHandler()) {
-            handler->restartComponent(kParamTitlesChanged | kParamValuesChanged |
-                                      kParamIDMappingChanged);
-        }
+        // Never call IComponentHandler::restartComponent directly here: this
+        // runs inside loadBackendOnce() on whichever thread first touches the
+        // plug-in (setupProcessing / setActive / getState), which is NOT the
+        // host UI thread. Cubase 13 requires it on the UI thread; queue it and
+        // deliver it from our message pump (or the next UI-thread view call).
+        requestRestartComponent(kParamTitlesChanged | kParamValuesChanged |
+                                kParamIDMappingChanged);
         return;
     }
     for (uint32_t i = 0; i < mNumParams; ++i) {
@@ -1792,9 +1979,7 @@ void BridgeComponent::refreshParameterInfoFromMeta(bool countChanged) {
         pi.stepCount = pm.stepCount;
         pi.flags = pm.canAutomate ? ParameterInfo::kCanAutomate : ParameterInfo::kNoFlags;
     }
-    if (IComponentHandler* handler = getComponentHandler()) {
-        handler->restartComponent(kParamTitlesChanged | kParamValuesChanged);
-    }
+    requestRestartComponent(kParamTitlesChanged | kParamValuesChanged);
 }
 
 // ---------------------------------------------------------------------------
@@ -1981,6 +2166,10 @@ tresult PLUGIN_API BridgeComponent::terminate() {
         CloseHandle(mMonitorStop);
         mMonitorStop = nullptr;
     }
+    destroyUiPumpWindow();
+    AcquireSRWLockExclusive(&mViewLock);
+    mActiveView.store(nullptr, std::memory_order_release);
+    ReleaseSRWLockExclusive(&mViewLock);
     if (mMode == Mode::kHelper) {
         mHelper.stop();
     } else if (mMode == Mode::kInProcess) {
@@ -1989,6 +2178,7 @@ tresult PLUGIN_API BridgeComponent::terminate() {
     mMode = Mode::kNone;
     mReady = false;
     mActive = false;
+    JPB_LOG("wrapper", "terminate");
     return SingleComponentEffect::terminate();
 }
 
@@ -2431,12 +2621,19 @@ bool BridgeComponent::viewNeedsInitialRect(int& w, int& h) { return editGetRect(
 
 bool BridgeComponent::viewAttached(BridgePlugView* view, void* hwnd) {
     if (!view) return false;
+    onUiThreadCall();
     ensureBackendLoaded();
-    if (!mHasEditor || !mReady || mFaulted) return false;
+    if (!mHasEditor || !mReady || mFaulted) {
+        JPB_LOG("wrapper", "attached: refused (hasEditor=%d ready=%d faulted=%d)", mHasEditor ? 1 : 0,
+                mReady ? 1 : 0, mFaulted ? 1 : 0);
+        return false;
+    }
     int w = 0, h = 0;
     editGetRect(w, h);
     view->updateSize(w, h);
-    if (!editOpen(hwnd)) return false;
+    const bool opened = editOpen(hwnd);
+    JPB_LOG("wrapper", "attached: hwnd=%p rect=%dx%d editOpen=%d", hwnd, w, h, opened ? 1 : 0);
+    if (!opened) return false;
     int w2 = 0, h2 = 0;
     editGetRect(w2, h2);
     if (w2 > 0 && h2 > 0) {
@@ -2444,7 +2641,9 @@ bool BridgeComponent::viewAttached(BridgePlugView* view, void* hwnd) {
         h = h2;
         view->updateSize(w, h);
     }
+    AcquireSRWLockExclusive(&mViewLock);
     mActiveView.store(view, std::memory_order_release);
+    ReleaseSRWLockExclusive(&mViewLock);
     if (view->frame()) {
         ViewRect r{0, 0, w, h};
         view->frame()->resizeView(view, &r);
@@ -2453,16 +2652,20 @@ bool BridgeComponent::viewAttached(BridgePlugView* view, void* hwnd) {
 }
 
 void BridgeComponent::viewRemoved(BridgePlugView* view) {
-    BridgePlugView* expected = view;
-    if (mActiveView.compare_exchange_strong(expected, nullptr)) {
-        editClose();
-    }
+    BridgePlugView* prev = nullptr;
+    AcquireSRWLockExclusive(&mViewLock);
+    prev = mActiveView.load(std::memory_order_acquire);
+    if (prev == view) mActiveView.store(nullptr, std::memory_order_release);
+    ReleaseSRWLockExclusive(&mViewLock);
+    JPB_LOG("wrapper", "removed: wasActive=%d", prev == view ? 1 : 0);
+    if (prev == view) editClose();
 }
 
 // BridgePlugView methods needing BridgeComponent
 tresult PLUGIN_API BridgePlugView::attached(void* parent, FIDString type) {
     if (!mComp) return kResultFalse;
     if (!isPlatformTypeSupported(type)) return kResultFalse;
+    mComp->onUiThreadCall();
     if (mAttached) {
         mComp->viewRemoved(this);
         mAttached = false;
@@ -2473,9 +2676,12 @@ tresult PLUGIN_API BridgePlugView::attached(void* parent, FIDString type) {
 }
 
 tresult PLUGIN_API BridgePlugView::removed() {
-    if (mComp && mAttached) {
-        mComp->viewRemoved(this);
-        mAttached = false;
+    if (mComp) {
+        mComp->onUiThreadCall();
+        if (mAttached) {
+            mComp->viewRemoved(this);
+            mAttached = false;
+        }
     }
     return kResultOk;
 }
@@ -2495,6 +2701,8 @@ tresult PLUGIN_API BridgePlugView::onKeyUp(char16 c, int16 keyCode, int16 modifi
 // ---------------------------------------------------------------------------
 tresult PLUGIN_API BridgeComponent::setActive(TBool state) {
     if (state) ensureBackendLoaded();
+    JPB_LOG("wrapper", "setActive(%d): ready=%d faulted=%d mode=%s", state ? 1 : 0, mReady ? 1 : 0,
+            mFaulted ? 1 : 0, mMode == Mode::kHelper ? "helper" : (mMode == Mode::kInProcess ? "in-process" : "none"));
     if (!mReady || mFaulted) {
         mActive = state != 0;
         return kResultOk;
@@ -2514,10 +2722,17 @@ tresult PLUGIN_API BridgeComponent::setActive(TBool state) {
 }
 
 tresult PLUGIN_API BridgeComponent::setupProcessing(ProcessSetup& newSetup) {
-    if (canProcessSampleSize(newSetup.symbolicSampleSize) != kResultTrue) return kResultFalse;
+    if (canProcessSampleSize(newSetup.symbolicSampleSize) != kResultTrue) {
+        JPB_LOG("wrapper", "setupProcessing rejected: sampleSize=%d (useDouble=%d)",
+                static_cast<int>(newSetup.symbolicSampleSize), mUseDouble ? 1 : 0);
+        return kResultFalse;
+    }
     processSetup = newSetup;
     // First real host use: load the VST2 backend now (not during scan).
     ensureBackendLoaded();
+    JPB_LOG("wrapper", "setupProcessing: sr=%.0f maxBlock=%d sampleSize=%d ready=%d faulted=%d",
+            newSetup.sampleRate, static_cast<int>(newSetup.maxSamplesPerBlock),
+            static_cast<int>(newSetup.symbolicSampleSize), mReady ? 1 : 0, mFaulted ? 1 : 0);
     if (!mReady || mFaulted) return kResultOk;
     if (newSetup.maxSamplesPerBlock > 0) {
         const int32_t mb = std::min<int32_t>(newSetup.maxSamplesPerBlock, static_cast<int32_t>(kMaxBlockSize));
@@ -2553,6 +2768,10 @@ tresult PLUGIN_API BridgeComponent::setParamNormalized(ParamID tag, ParamValue v
 tresult PLUGIN_API BridgeComponent::getParamStringByValue(ParamID tag, ParamValue valueNormalized,
                                                           String128 string) {
     if (tag >= mNumParams || !string) return kInvalidArgument;
+    if (!mLoggedFirstParamStr.exchange(true, std::memory_order_acq_rel)) {
+        JPB_LOG("wrapper", "getParamStringByValue: first call tag=%d value=%.4f", static_cast<int>(tag),
+                valueNormalized);
+    }
     const float cur = mParamValues[tag].load(std::memory_order_acquire);
     char buf[64]{};
     if (std::fabs(static_cast<float>(valueNormalized) - cur) <= 0.002f) {
@@ -2584,11 +2803,18 @@ tresult PLUGIN_API BridgeComponent::getParamValueByString(ParamID tag, TChar* st
 
 IPlugView* PLUGIN_API BridgeComponent::createView(FIDString name) {
     if (name && std::strcmp(name, ViewType::kEditor) != 0) return nullptr;
+    onUiThreadCall();
     ensureBackendLoaded();
-    if (!mHasEditor || !mReady || mFaulted) return nullptr;
+    if (!mHasEditor || !mReady || mFaulted) {
+        JPB_LOG("wrapper", "createView refused: hasEditor=%d ready=%d faulted=%d", mHasEditor ? 1 : 0,
+                mReady ? 1 : 0, mFaulted ? 1 : 0);
+        return nullptr;
+    }
     BridgePlugView* view = new BridgePlugView(this);
     int w = 0, h = 0;
     if (editGetRect(w, h) && w > 0 && h > 0) view->updateSize(w, h);
+    JPB_LOG("wrapper", "createView: editor %dx%d view=%p (refcount=1)", w, h,
+            static_cast<void*>(view));
     return view;
 }
 
@@ -2657,6 +2883,8 @@ tresult PLUGIN_API BridgeComponent::getState(IBStream* state) {
     }
     if (payload.size() > kChunkCapacity) payload.resize(kChunkCapacity);
     hdr.payloadBytes = static_cast<uint32_t>(payload.size());
+    JPB_LOG("wrapper", "getState: mode=%u params=%u payload=%u ready=%d", hdr.mode, hdr.numParams,
+            hdr.payloadBytes, mReady ? 1 : 0);
     if (!writeAll(state, &hdr, static_cast<int32>(sizeof(hdr)))) return kResultFalse;
     if (!payload.empty() && !writeAll(state, payload.data(), static_cast<int32>(payload.size())))
         return kResultFalse;
@@ -2677,6 +2905,8 @@ tresult PLUGIN_API BridgeComponent::setState(IBStream* state) {
     ensureBackendLoaded();
     StateHeader hdr{};
     if (!readExact(state, &hdr, static_cast<int32>(sizeof(hdr)))) return kResultFalse;
+    JPB_LOG("wrapper", "setState: mode=%u params=%u program=%d payload=%u", hdr.mode, hdr.numParams,
+            hdr.program, hdr.payloadBytes);
     if (hdr.magic != kStateMagic || hdr.version != kStateVersion || hdr.payloadBytes > kChunkCapacity)
         return kResultFalse;
     std::vector<uint8_t> payload(hdr.payloadBytes);
@@ -2846,7 +3076,16 @@ void BridgeComponent::buildMidiFromEvents(IEventList* events) {
             default:
                 continue;
         }
-        if (len >= 2) pushInMidi(bytes[0], bytes[1], len >= 3 ? bytes[2] : 0, ev.sampleOffset);
+        if (len >= 2) {
+            pushInMidi(bytes[0], bytes[1], len >= 3 ? bytes[2] : 0, ev.sampleOffset);
+            if (!mLoggedFirstMidi.exchange(true, std::memory_order_acq_rel)) {
+                JPB_LOG("wrapper", "midi in: first event type=%d status=0x%02X d1=%u d2=%u at=%d mode=%s",
+                        static_cast<int>(ev.type), static_cast<unsigned>(bytes[0]),
+                        static_cast<unsigned>(bytes[1]),
+                        static_cast<unsigned>(len >= 3 ? bytes[2] : 0), static_cast<int>(ev.sampleOffset),
+                        mMode == Mode::kHelper ? "helper" : "in-process");
+            }
+        }
     }
 }
 
@@ -3328,6 +3567,16 @@ tresult BridgeComponent::processChunk(ProcessData& data) {
 
     const bool ok = backendProcess(data, useDouble, n);
     tlsSelf = nullptr;
+    if (!mLoggedFirstProcess.exchange(true, std::memory_order_acq_rel)) {
+        const int32 evCount = data.inputEvents ? data.inputEvents->getEventCount() : -1;
+        int32 outCh = 0;
+        if (data.outputs && data.numOutputs > 0) outCh = data.outputs[0].numChannels;
+        JPB_LOG("wrapper",
+                "process: first block n=%d in=%d out=%d hostOutCh=%d useDouble=%d events=%d ok=%d",
+                static_cast<int>(n), static_cast<int>(data.numInputs),
+                static_cast<int>(data.numOutputs), static_cast<int>(outCh), useDouble ? 1 : 0,
+                static_cast<int>(evCount), ok ? 1 : 0);
+    }
     if (!ok) {
         silenceVst3Outputs(data);
         if (mMode == Mode::kHelper && mHelper.shm) {
@@ -3481,6 +3730,8 @@ std::string sanitizeSubCategories(const std::string& pipeSeparated) {
     return out;
 }
 
+static IPluginFactory3* g_factory = nullptr;
+
 class BridgePluginFactory final : public IPluginFactory3 {
 public:
     explicit BridgePluginFactory(const ModuleConfig& m) : mModule(m) {
@@ -3503,6 +3754,13 @@ public:
         copyUtf8ToChar16(kVstVersionString, mSdk16, PClassInfoW::kVersionSize);
         mNameAscii = toAsciiLossy(mName);
         mVersionAscii = toAsciiLossy(mVersion);
+    }
+
+    ~BridgePluginFactory() {
+        // Like the SDK's CPluginFactory: never leave the global pointing at a
+        // deleted factory (a later GetPluginFactory() would call addRef() on
+        // freed memory -> jump through a dangling vtable inside Cubase).
+        if (g_factory == this) g_factory = nullptr;
     }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
@@ -3616,21 +3874,21 @@ private:
 };
 }  // namespace
 
-static IPluginFactory3* g_factory = nullptr;
-
 extern "C" SMTG_EXPORT_SYMBOL IPluginFactory* PLUGIN_API GetPluginFactory() {
     if (g_factory) {
-        g_factory->addRef();
-        return g_factory;
+        IPluginFactory3* existing = g_factory;
+        existing->addRef();
+        return existing;
     }
     ensureModuleConfig();
     const ModuleConfig& m = g_module;
 
-    g_factory = new BridgePluginFactory(m);
+    IPluginFactory3* created = new BridgePluginFactory(m);
+    g_factory = created;
     JPB_LOG("factory", "GetPluginFactory -> name=\"%s\" vendor=\"%s\" uid=%s subCats=\"%s\" config=%s",
             m.cfg.name.c_str(), m.cfg.vendor.c_str(), fuidToHex(m.uid).c_str(),
             m.cfg.category.c_str(), m.configSource);
-    return g_factory;
+    return created;
 }
 
 }  // namespace jpb::wrapper

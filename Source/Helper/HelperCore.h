@@ -882,6 +882,9 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
     uint64_t lastSeq = 0;
     uint32_t zeroedIns = kMaxChannels + 1;  // silence buffers cleared once (and on channel change)
     bool spinNext = true;                   // idle-timeout loops skip the request spin
+    bool loggedFirstBlock = false;
+    bool loggedFirstMidi = false;
+    uint64_t blocksDone = 0;
 
     for (;;) {
         if (ctx.shutdown.load(std::memory_order_acquire)) break;
@@ -999,6 +1002,16 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
                 ++eventCount;
             }
         }
+        if (eventCount > 0 && !loggedFirstMidi) {
+            loggedFirstMidi = true;
+            const VstMidiEvent& m0 = sc.midiEvents[0];
+            JPB_HLOG("audio: first midi event count=%u type=%d data=%02X %02X %02X at=%d",
+                     eventCount, static_cast<int>(m0.type),
+                     static_cast<unsigned>(static_cast<unsigned char>(m0.midiData[0])),
+                     static_cast<unsigned>(static_cast<unsigned char>(m0.midiData[1])),
+                     static_cast<unsigned>(static_cast<unsigned char>(m0.midiData[2])),
+                     static_cast<int>(m0.deltaFrames));
+        }
 
         // 3) build planar pointer tables pointing straight at the shared buffers
         //    (zero-copy: the plug-in reads ab.in* and writes ab.out* in place;
@@ -1056,6 +1069,8 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
         }
 
         if (crashed || crashCode != 0) {
+            JPB_HLOG("audio: plug-in SEH crash 0x%08lX (n=%u ins=%u outs=%u events=%u) -> silence",
+                     static_cast<unsigned long>(crashCode), n, ins, outs, eventCount);
             silenceOutputs(ctx, n, useDouble);
             ctx.pluginDead.store(true, std::memory_order_release);
             s.header.pluginCrashed = 1;
@@ -1064,6 +1079,24 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
             helperFinishAudioBlock(s, seq, kAudioCrashed, 0);
             SetEvent(ctx.audioAckEvent);
             continue;
+        }
+
+        if (!loggedFirstBlock) {
+            loggedFirstBlock = true;
+            double peak = 0.0;
+            for (uint32_t ch = 0; ch < outs; ++ch) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    const double v = useDouble ? ab.outD[ch][i] : static_cast<double>(ab.outF[ch][i]);
+                    if (v > peak) peak = v;
+                    else if (-v > peak) peak = -v;
+                }
+            }
+            JPB_HLOG("audio: first block n=%u ins=%u outs=%u events=%u useDouble=%d peak=%.6f", n,
+                     ins, outs, eventCount, useDouble ? 1 : 0, peak);
+        }
+        ++blocksDone;
+        if (blocksDone == 5000) {
+            JPB_HLOG("audio: 5000 blocks processed (last n=%u events=%u)", n, eventCount);
         }
 
         LARGE_INTEGER t1;
@@ -1346,6 +1379,7 @@ inline void serviceControlRequest(HelperContext& ctx) {
                 case CallKind::kMainsChanged:
                     // audioActive gates the helper's user-mode request spin:
                     // started -> short spin before sleeping, stopped -> sleep at once.
+                    JPB_HLOG("mainsChanged: value=%lld", static_cast<long long>(value));
                     ctx.audioActive.store(value != 0, std::memory_order_release);
                     helperSetAudioActive(s, value != 0);
                     if (value != 0) {
@@ -1590,7 +1624,12 @@ inline void serviceControlRequest(HelperContext& ctx) {
                 case CallKind::kEditOpen: {
                     HWND parent = reinterpret_cast<HWND>(static_cast<uintptr_t>(value));
                     uint32_t ok = 0;
-                    bool sent = sendGuiCommand(ctx, kGuiCmdOpen, parent, 8000, ok);
+                    // Keep the helper-side wait shorter than the host control
+                    // timeout (5 s default) so a slow plug-in UI init returns a
+                    // clean error instead of marking the whole bridge faulted.
+                    bool sent = sendGuiCommand(ctx, kGuiCmdOpen, parent, 4000, ok);
+                    JPB_HLOG("editOpen: parent=%p sent=%d ok=%u", static_cast<void*>(parent),
+                             sent ? 1 : 0, ok);
                     if (!sent) {
                         finalState = kCallError;
                         appendReply("editor open timeout");
