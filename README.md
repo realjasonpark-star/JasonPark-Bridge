@@ -1,4 +1,4 @@
-# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지 (v1.1)
+# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지 (v1.2)
 
 Windows 전용 VST2(2.4) 브릿지 유틸리티입니다. 32비트(x86) 또는 64비트(x64) VST2 `.dll`을
 **VST 3.8.0(64비트) 단일 파일 `.vst3`** 로 감싸서 최신 DAW(Cubase 13+ 등)에서 불러올 수 있게 합니다.
@@ -6,7 +6,13 @@ Windows 전용 VST2(2.4) 브릿지 유틸리티입니다. 32비트(x86) 또는 6
 - **x64 `.dll`**: 64비트 래퍼가 `LoadLibraryExW(LOAD_WITH_ALTERED_SEARCH_PATH)`로 직접 인프로세스 로드
   (SEH로 크래시 격리, 지연·오버헤드 최소). `sandbox_x64 = 1`이면 x64 헬퍼 격리 실행.
 - **x86 `.dll`**: Win32 x86 격리 헬퍼 프로세스(`JasonParkBridgeHelper32.exe`)와 고정 레이아웃 공유 메모리
-  + 이벤트 기반 IPC. 플러그인 크래시·타임아웃이 DAW를 죽이지 않고 **무음 출력 + 오류 상태**로 전환됩니다.
+  + 하이브리드 스핀-웨이트 IPC(v1.2). 플러그인 크래시·타임아웃이 DAW를 죽이지 않고 **무음 출력 + 오류 상태**로 전환됩니다.
+- **초저지연 IPC(v1.2)**: 오디오 블록 핸드셰이크를 캐시라인 분리 시퀀스 플래그(`AudioSpinChannel`, `alignas(64)` 2라인)로
+  옮겨 호스트는 최대 **120 μs** `_mm_pause()` 스핀 후 커널 이벤트(`audioAck`)로 폴백, 헬퍼는 오디오 활성(재생) 상태에서만
+  최대 **150 μs** 요청 스핀 후 `audioWaiterSleeping=1` 표시 + `WaitForMultipleObjects`(10 ms 안전 슬라이스). 커널 이벤트는
+  헬퍼가 실제로 잠들어 있을 때만 `SetEvent`합니다(seq_cst Dekker 핸드셰이크로 lost wakeup 없음).
+  추가로 헬퍼 오디오 스레드에 동적 로드 `avrt.dll` 기반 **MMCSS `Pro Audio` + `AVRT_PRIORITY_CRITICAL`**
+  (실패 시 `THREAD_PRIORITY_TIME_CRITICAL` 폴백+로그), 헬퍼/래퍼 **제로카피·불필요 복사 제거**를 적용했습니다.
 - **플랫 출력(신규)**: 선택한 출력 폴더 **바로 아래에 `플러그인명.vst3` 파일 1개**씩만 생성됩니다.
   하위 폴더(`Contents/…`), `bridge.ini`, `moduleinfo.json` 없이, 설정은 `.vst3` PE 안의
   `RCDATA("JPB_CONFIG")` 리소스에 임베드됩니다.
@@ -23,9 +29,9 @@ Windows 전용 VST2(2.4) 브릿지 유틸리티입니다. 32비트(x86) 또는 6
 | 파일 | 산출물 | 설명 |
 |---|---|---|
 | `Source/Vst2Abi.h` | 헤더 | 클린룸 최소 VST 2.4 C ABI. `static_assert`로 x86/x64 오프셋·크기 검증 (`AEffect` 144/192바이트). |
-| `Source/BridgeProtocol.h` | 헤더 | 버전 관리(`magic='JPB1'`, `version=1.0`) 공유 메모리 IPC. 전 섹션 `alignas(64)`, 고정 폭 필드만 사용(포인터 없음), x86/x64 동일 레이아웃(`877,696`바이트). `CallKind::kEditKeyDown/Up` 추가(레이아웃 무변경). |
+| `Source/BridgeProtocol.h` | 헤더 | 버전 관리(`magic='JPB1'`, `version=1.1` 프로토콜/v1.2) 공유 메모리 IPC. 전 섹션 `alignas(64)`, 고정 폭 필드만 사용(포인터 없음), x86/x64 동일 레이아웃(`877,824`바이트). v1.2에서 `AudioSpinChannel`(128바이트, 2 캐시라인) 추가 — 기존 오프셋 0~877,695는 그대로입니다. |
 | `Source/BridgeLog.h` | 헤더 | `%LOCALAPPDATA%\JasonParkBridge\bridge.log` 진단 로거 (wrapper·Helper32·Helper64 공용). |
-| `Source/Helper32/main_helper32.cpp` (+ `Source/Helper/HelperCore.h`) | `JasonParkBridgeHelper32.exe` (Win32 x86) | `--shm/--req/--ack/--dll/--parent-pid`로 구동. MSVC SEH(`__try/__except`)로 플러그인 내부 크래시 포착 → `pluginCrashed=1`. 별도 오디오/컨트롤/GUI 스레드, `WaitForSingleObject(parent)` 고아 방지(실패 시 Job 객체에 위임), `--probe` 모드 포함. |
+| `Source/Helper32/main_helper32.cpp` (+ `Source/Helper/HelperCore.h`) | `JasonParkBridgeHelper32.exe` (Win32 x86) | `--shm/--req/--ack/--dll/--parent-pid`로 구동. MSVC SEH(`__try/__except`)로 플러그인 내부 크래시 포착 → `pluginCrashed=1`. 별도 오디오/컨트롤/GUI 스레드, MMCSS "Pro Audio" 우선순위(동적 `avrt.dll`), 하이브리드 스핀-웨이트 오디오 스레드(오디오 활성 시에만 150 μs 스핀), 부모 프로세스 `WaitForSingleObject(parent)` 고아 방지(실패 시 Job 객체에 위임), `--probe` 모드 포함. |
 | `Source/Probe64/main_probe64.cpp` | `JasonParkBridgeProbe64.exe` (x64) | x64용 격리 프로브. 같은 소스가 x64 샌드박스 헬퍼(`sandbox_x64=1`)로도 동작. |
 | `Source/Wrapper/BridgeWrapper.cpp` | `JasonParkBridge.vst3` (x64, VST 3.8.0 SDK MIT) | `SingleComponentEffect` 기반 `IAudioProcessor`+`IComponent`+`IEditController`+`IPlugView`. 자체 `BridgePluginFactory`(IPluginFactory3: `getClassInfo`/`getClassInfo2`/`getClassInfoUnicode` 모두 응답). RCDATA 임베드 설정 로드, 지연 백엔드 로딩, SEH 격리, 4096샘플 초과 블록 분할 처리. |
 | `Source/Builder/BridgeBuilder.cpp` (+ `BuilderLayout.h`) | `JasonParkBridgeBuilder.exe` (x64 GUI) | 스캔→프로브→**플랫 `.vst3` 생성 + RCDATA 임베드**. EQ-01/Peak-01 가족룩의 앤티크 브론즈-샴페인 골드 테마. |
@@ -109,7 +115,8 @@ FUID는 모듈 전체 경로 해시로 빌드해 DAW 목록에 뜨긴 하되, `b
 | `ParamQueue` ×2 | 9,088 / 17,344 | 8,256 | 호스트→헬퍼 / 헬퍼→호스트 파라미터 변경 링 (512) |
 | `MidiQueue` ×2 | 25,600 / 58,432 | 32,832 | MIDI IN/OUT 락프리 링 (1024 × 32바이트) |
 | `AudioBuffers` | 91,264 | 786,432 | Planar `float[8][4096]`×2 + `double[8][4096]`×2 |
-| **합계** | | **877,696** | 상태 청크용 별도 매핑 `<shm>_chunk` (8 MiB) |
+| `AudioSpinChannel` (v1.2) | 877,696 | 128 | 2 캐시라인: 호스트→헬퍼 `audioSeq`/`audioNumSamples`/`audioFlags`, 헬퍼→호스트 `audioDoneSeq`/`audioStatus`/`audioWaiterSleeping`/`audioProcessTimeNs`/`audioHelperActive` |
+| **합계** | | **877,824** | 상태 청크용 별도 매핑 `<shm>_chunk` (8 MiB) |
 
 ---
 
@@ -171,7 +178,29 @@ VST 3 SDK는 `FetchContent`로 `steinbergmedia/vst3sdk` 태그 `v3.8.0_build_66`
 
 ---
 
-## 6. 호환성 수정 요약 (v1.1)
+## 6. 오디오 경로 최적화 요약 (v1.2)
+
+- **하이브리드 스핀-웨이트 IPC (`AudioSpinChannel`)**: 오디오 블록 왕복에서 커널 이벤트 2회(`audioReq`/`audioAck`)를 제거.
+  - 호스트: `beginAudioBlock`이 `audioSeq`를 seq_cst로 publish → `audioWaiterSleeping` 확인(0이면 `SetEvent(audioReq)` 생략) →
+    최대 **120 μs**(QPC 기준, 32회 pause마다 QPC 확인) `_mm_pause()` 스핀으로 `audioDoneSeq` 대기 → 안 오면
+    `WaitForSingleObject(audioAck, waitMs)`로 폴백(타임아웃 250 ms 유지).
+  - 헬퍼: `effStartProcess`(mains on) 상태일 때만 최대 **150 μs** 요청 스핀. 잠들기 전 `audioWaiterSleeping=1`(seq_cst) 저장 후
+    `audioSeq`(seq_cst) 재확인(더블 체크) → 없으면 `WaitForMultipleObjects({audioReqEvent, audioStopEvent}, 10 ms)`.
+    유휴 타임아웃 후에는 스핀을 건너뛰고 바로 수면(코어 점유 방지). `audioStopEvent`/부모 프로세스 감시는 그대로 유지.
+  - `seq_cst` 저장-로드 쌍(호스트: `audioSeq` 저장 → `audioWaiterSleeping` 로드 / 헬퍼: `audioWaiterSleeping` 저장 → `audioSeq` 로드)으로
+    lost wakeup이 불가능. 요청 플래그와 완료 플래그는 서로 다른 캐시라인(offset 0 vs 64)에 있어 false sharing이 없습니다.
+  - 진단: 헬퍼 종료 시 `audio handshake: spinBlocks=… sleepBlocks=…`, 래퍼 `stop()` 시
+    `audio handshake: blocks=… spinHits=… waitFallbacks=… reqEvent=… reqDirect=…`를 `bridge.log`에 기록.
+- **MMCSS `Pro Audio` 실시간 우선순위**: 헬퍼 오디오 스레드가 `LoadLibraryW(L"avrt.dll")`로 동적 로드한
+  `AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex)` + `AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL)` 적용,
+  종료 시 `AvRevertMmThreadCharacteristics`+`FreeLibrary`. 실패 시 `THREAD_PRIORITY_TIME_CRITICAL` 폴백 + 로그. 링크 의존성 0.
+- **제로카피 오디오 버퍼 경로**: 헬퍼는 로컬 스테이징 없이 `shared->audioBufs` 채널 포인터를 플러그인에 직접 전달하고(기존 유지),
+  미사용 입력 채널 무음 버퍼는 첫 블록/채널 수 변경 시에만 0으로 채웁니다. 레거시 `process()` 누산 폴백·채널 수 불일치는 그대로 안전 처리.
+  래퍼는 플러그인이 실제로 쓰는 입력 채널(0..`numInputs`)만 공유메모리로 복사하고(초과 호스트 채널 복사 제거), 출력도 호스트 채널 범위만 복사합니다.
+- **주의**: 프로토콜 레이아웃이 바뀌어(1.0 → 1.1, 877,696 → 877,824바이트) v1.1 헬퍼/래퍼와 섞어 쓸 수 없습니다.
+  새 빌더로 브릿지를 다시 생성(또는 새 `Helper32`를 사용)해야 합니다.
+
+## 7. 호환성 수정 요약 (v1.1)
 
 - **치명적**: 래퍼가 번들의 `Contents\Resources\bridge.ini`가 아닌 `Resources\bridge.ini`를 찾아
   **모든 브릿지에서 설정 로드가 실패**하던 경로 버그 수정 → 전 플러그인이 같은 이름/"bridge.ini missing"으로
@@ -202,7 +231,7 @@ VST 3 SDK는 `FetchContent`로 `steinbergmedia/vst3sdk` 태그 `v3.8.0_build_66`
 
 ---
 
-## 7. Cubase 13+ 사용 팁
+## 8. Cubase 13+ 사용 팁
 
 - 이전 버전에서 이미 스캔했던 플러그인은 Cubase의 플러그인 블랙리스트에 남아 있을 수 있습니다.
   **스튜디오 → 스튜디오 설정 → VST 플러그인 관리자 → 블랙리스트 다시 검사(Rescan / Reset Blacklist)** 후

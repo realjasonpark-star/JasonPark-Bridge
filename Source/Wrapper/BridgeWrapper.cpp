@@ -18,6 +18,13 @@
 #endif
 #include <windows.h>
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#  include <immintrin.h>
+#  ifndef JPB_WRAPPER_X86_PAUSE
+#    define JPB_WRAPPER_X86_PAUSE 1
+#  endif
+#endif
+
 #include "public.sdk/source/vst/vstsinglecomponenteffect.h"
 #include "public.sdk/source/main/pluginfactory.h"
 #include "pluginterfaces/base/funknownimpl.h"
@@ -337,6 +344,36 @@ static uint32_t countTrailingZeros(uint32_t bits) {
 }
 
 // ---------------------------------------------------------------------------
+//  x86 PAUSE + QPC helpers for the v1.2 user-mode spin-wait
+// ---------------------------------------------------------------------------
+static inline void hostCpuPause() noexcept {
+#if defined(JPB_WRAPPER_X86_PAUSE)
+    _mm_pause();
+#else
+    YieldProcessor();
+#endif
+}
+
+static uint64_t hostQpcFrequency() {
+    static const uint64_t freq = []() -> uint64_t {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? static_cast<uint64_t>(f.QuadPart) : 10000000ULL;
+    }();
+    return freq;
+}
+
+static inline uint64_t hostQpcNow() {
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return static_cast<uint64_t>(c.QuadPart);
+}
+
+static inline uint64_t hostQpcTicksForUs(uint32_t us) {
+    return (hostQpcFrequency() * static_cast<uint64_t>(us)) / 1000000ULL;
+}
+
+// ---------------------------------------------------------------------------
 //  Helper process client (x86 / x64 sandbox)
 // ---------------------------------------------------------------------------
 struct HelperClient {
@@ -361,6 +398,12 @@ struct HelperClient {
     std::atomic<bool> faulted{false};
     std::atomic<bool> exited{false};
     std::atomic<bool> crashed{false};
+    // v1.2 hybrid spin-wait diagnostics (host side)
+    uint64_t audioBlocks = 0;
+    uint64_t audioSpinHits = 0;     // completed inside the user-mode spin
+    uint64_t audioWaitFallbacks = 0;  // needed the kernel event wait
+    uint64_t audioReqEvents = 0;    // SetEvent(audioReq) because helper was asleep
+    uint64_t audioReqDirect = 0;    // request handed over without a kernel event
     bool ready = false;
     std::string lastError;
 
@@ -705,6 +748,17 @@ struct HelperClient {
         shm = nullptr;
         shmMapping = nullptr;
         ctrlReq = ctrlAck = audioReq = audioAck = guiReq = nullptr;
+        if (audioBlocks > 0) {
+            JPB_LOG("wrapper",
+                    "audio handshake: blocks=%llu spinHits=%llu waitFallbacks=%llu reqEvent=%llu "
+                    "reqDirect=%llu",
+                    static_cast<unsigned long long>(audioBlocks),
+                    static_cast<unsigned long long>(audioSpinHits),
+                    static_cast<unsigned long long>(audioWaitFallbacks),
+                    static_cast<unsigned long long>(audioReqEvents),
+                    static_cast<unsigned long long>(audioReqDirect));
+        }
+        audioBlocks = audioSpinHits = audioWaitFallbacks = audioReqEvents = audioReqDirect = 0;
         ready = false;
     }
 };
@@ -2900,49 +2954,90 @@ bool BridgeComponent::backendProcessHelper(ProcessData& data, bool useDouble, in
     AudioBuffers& ab = s.audioBufs;
     const bool haveInputBus = data.numInputs > 0 && data.inputs && data.inputs[0].numChannels > 0;
     const bool haveOutputBus = data.numOutputs > 0 && data.outputs && data.outputs[0].numChannels > 0;
+    const uint32_t hostInCh =
+        haveInputBus ? static_cast<uint32_t>(std::clamp<int32>(data.inputs[0].numChannels, 0, static_cast<int32>(kMaxChannels))) : 0u;
+    const uint32_t hostOutCh =
+        haveOutputBus ? static_cast<uint32_t>(std::clamp<int32>(data.outputs[0].numChannels, 0, static_cast<int32>(kMaxChannels))) : 0u;
 
+    // Copy only the channels the plug-in actually consumes (0..ins). Host
+    // channels beyond ins are never read by the helper (it points them at its
+    // silence buffers) and host channels beyond hostInCh are zero-filled, so
+    // the previous per-block copies of unused channels are gone.
     if (useDouble) {
-        for (uint32_t ch = 0; ch < kMaxChannels; ++ch) {
+        const double* const* src =
+            (haveInputBus && data.inputs[0].channelBuffers64) ? data.inputs[0].channelBuffers64 : nullptr;
+        for (uint32_t ch = 0; ch < ins; ++ch) {
             double* dst = ab.inD[ch];
-            if (haveInputBus && static_cast<int32>(ch) < data.inputs[0].numChannels &&
-                data.inputs[0].channelBuffers64 &&
-                data.inputs[0].channelBuffers64[ch] != nullptr) {
-                std::memcpy(dst, data.inputs[0].channelBuffers64[ch], sizeof(double) * n);
-            } else if (ch < ins) {
-                std::memset(dst, 0, sizeof(double) * n);
-            }
+            const double* from = (src && ch < hostInCh) ? src[ch] : nullptr;
+            if (from) std::memcpy(dst, from, sizeof(double) * n);
+            else std::memset(dst, 0, sizeof(double) * n);
         }
     } else {
-        for (uint32_t ch = 0; ch < kMaxChannels; ++ch) {
+        const float* const* src =
+            (haveInputBus && data.inputs[0].channelBuffers32) ? data.inputs[0].channelBuffers32 : nullptr;
+        for (uint32_t ch = 0; ch < ins; ++ch) {
             float* dst = ab.inF[ch];
-            if (haveInputBus && static_cast<int32>(ch) < data.inputs[0].numChannels &&
-                data.inputs[0].channelBuffers32 &&
-                data.inputs[0].channelBuffers32[ch] != nullptr) {
-                std::memcpy(dst, data.inputs[0].channelBuffers32[ch], sizeof(float) * n);
-            } else if (ch < ins) {
-                std::memset(dst, 0, sizeof(float) * n);
-            }
+            const float* from = (src && ch < hostInCh) ? src[ch] : nullptr;
+            if (from) std::memcpy(dst, from, sizeof(float) * n);
+            else std::memset(dst, 0, sizeof(float) * n);
         }
     }
 
     uint32_t flags = 0;
     if (useDouble) flags |= kAudioDouble;
     if (data.inputs==nullptr || data.numInputs == 0) flags |= kAudioSilentInput;
+
+    // ---- v1.2 hybrid spin-wait handshake ---------------------------------
+    // 1) publish the block (seq_cst store of audioSeq)
     const uint64_t seq = beginAudioBlock(s, static_cast<uint32_t>(n), flags);
-    SetEvent(mHelper.audioReq);
+    ++mHelper.audioBlocks;
+    // 2) wake the helper through the kernel ONLY if it is actually blocked on
+    //    the audioReq event; a helper that is spinning sees audioSeq directly
+    //    (Dekker-style ordering, no lost wakeup - see BridgeProtocol.h).
+    if (hostMustSignalAudioReq(s)) {
+        SetEvent(mHelper.audioReq);
+        ++mHelper.audioReqEvents;
+    } else {
+        ++mHelper.audioReqDirect;
+    }
 
     const ULONGLONG deadline = GetTickCount64() + mHelper.rtTimeoutMs;
     bool done = false;
-    for (;;) {
-        if (isAudioBlockDone(s, seq)) {
-            done = true;
-            break;
+
+    // 3) user-mode spin up to kAudioHostSpinMaxUs (120 us): when the helper
+    //    answers inside this window the kernel wake-up is skipped entirely.
+    {
+        const uint64_t spinDeadline = hostQpcNow() + hostQpcTicksForUs(kAudioHostSpinMaxUs);
+        uint32_t iters = 0;
+        for (;;) {
+            if (isAudioBlockDone(s, seq)) {
+                done = true;
+                break;
+            }
+            hostCpuPause();
+            if ((++iters & 31u) == 0 && hostQpcNow() >= spinDeadline) break;
         }
-        const ULONGLONG now = GetTickCount64();
-        if (now >= deadline) break;
-        const DWORD waitMs = static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, mHelper.rtTimeoutMs));
-        DWORD w = WaitForSingleObject(mHelper.audioAck, waitMs);
-        if (w == WAIT_TIMEOUT) break;
+        if (done) ++mHelper.audioSpinHits;
+    }
+
+    // 4) fallback: kernel event wait on audioAck until the RT timeout deadline
+    //    (keeps CPU usage and hang protection as in v1.1).
+    if (!done) {
+        ++mHelper.audioWaitFallbacks;
+        for (;;) {
+            if (isAudioBlockDone(s, seq)) {
+                done = true;
+                break;
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            const DWORD waitMs = static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, mHelper.rtTimeoutMs));
+            DWORD w = WaitForSingleObject(mHelper.audioAck, waitMs);
+            if (w == WAIT_TIMEOUT) {
+                if (isAudioBlockDone(s, seq)) done = true;
+                break;
+            }
+        }
     }
     if (!done && isAudioBlockDone(s, seq)) done = true;
     if (!done) {
@@ -2962,19 +3057,23 @@ bool BridgeComponent::backendProcessHelper(ProcessData& data, bool useDouble, in
         return false;
     }
 
+    // Copy back only host output channels (0..hostOutCh); channels the plug-in
+    // does not produce are zero-filled.
     if (haveOutputBus) {
         if (useDouble) {
-            for (int ch = 0; ch < data.outputs[0].numChannels && ch < static_cast<int>(kMaxChannels); ++ch) {
-                double* dst = data.outputs[0].channelBuffers64 ? data.outputs[0].channelBuffers64[ch] : nullptr;
+            double* const* dstArr = data.outputs[0].channelBuffers64;
+            for (uint32_t ch = 0; ch < hostOutCh; ++ch) {
+                double* dst = dstArr ? dstArr[ch] : nullptr;
                 if (!dst) continue;
-                if (ch < static_cast<int>(outs)) std::memcpy(dst, ab.outD[ch], sizeof(double) * n);
+                if (ch < outs) std::memcpy(dst, ab.outD[ch], sizeof(double) * n);
                 else std::memset(dst, 0, sizeof(double) * n);
             }
         } else {
-            for (int ch = 0; ch < data.outputs[0].numChannels && ch < static_cast<int>(kMaxChannels); ++ch) {
-                float* dst = data.outputs[0].channelBuffers32 ? data.outputs[0].channelBuffers32[ch] : nullptr;
+            float* const* dstArr = data.outputs[0].channelBuffers32;
+            for (uint32_t ch = 0; ch < hostOutCh; ++ch) {
+                float* dst = dstArr ? dstArr[ch] : nullptr;
                 if (!dst) continue;
-                if (ch < static_cast<int>(outs)) std::memcpy(dst, ab.outF[ch], sizeof(float) * n);
+                if (ch < outs) std::memcpy(dst, ab.outF[ch], sizeof(float) * n);
                 else std::memset(dst, 0, sizeof(float) * n);
             }
         }

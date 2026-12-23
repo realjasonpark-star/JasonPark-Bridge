@@ -28,6 +28,13 @@
 #include <shellapi.h>
 #include <objbase.h>
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#  include <immintrin.h>
+#  ifndef JPB_HELPER_X86_PAUSE
+#    define JPB_HELPER_X86_PAUSE 1
+#  endif
+#endif
+
 #include "BridgeConfig.h"
 #include "BridgeLog.h"
 #include "BridgeProtocol.h"
@@ -165,6 +172,7 @@ struct HelperContext {
     std::atomic<bool> editorOpen{false};
     std::atomic<bool> pluginDead{false};
     std::atomic<bool> shutdown{false};
+    std::atomic<bool> audioActive{false};  // effStartProcess in effect (mains on)
 
     uint64_t lastCallSeq = 0;
     uint32_t numParams = 0;
@@ -746,39 +754,204 @@ inline void silenceOutputs(HelperContext& ctx, uint32_t n, bool useDouble) {
     }
 }
 
+// ---------------------------------------------------------------------------
+//  QPC timing + MMCSS "Pro Audio" priority for the audio thread
+// ---------------------------------------------------------------------------
+inline uint64_t audioQpcFrequency() {
+    static const uint64_t freq = []() -> uint64_t {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? static_cast<uint64_t>(f.QuadPart) : 10000000ULL;
+    }();
+    return freq;
+}
+
+inline uint64_t audioQpcNow() {
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return static_cast<uint64_t>(c.QuadPart);
+}
+
+inline uint64_t audioQpcTicksForUs(uint32_t us) {
+    return (audioQpcFrequency() * static_cast<uint64_t>(us)) / 1000000ULL;
+}
+
+inline void audioCpuPause() noexcept {
+#if defined(JPB_HELPER_X86_PAUSE)
+    _mm_pause();
+#else
+    YieldProcessor();
+#endif
+}
+
+// MMCSS "Pro Audio" real-time priority. avrt.dll is loaded dynamically so the
+// helper keeps zero link-time dependency on it; if loading or MMCSS fails the
+// caller falls back to THREAD_PRIORITY_TIME_CRITICAL and logs the reason.
+struct ProAudioMmcss {
+    using AvSetMmThreadCharacteristicsWFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+    using AvSetMmThreadPriorityFn = BOOL(WINAPI*)(HANDLE, int);
+    using AvRevertMmThreadCharacteristicsFn = BOOL(WINAPI*)(HANDLE);
+
+    static constexpr int kAvrtPriorityCritical = 2;  // AVRT_PRIORITY_CRITICAL
+
+    HMODULE module = nullptr;
+    HANDLE task = nullptr;
+    DWORD taskIndex = 0;
+    bool critical = false;
+    DWORD lastError = 0;
+    AvRevertMmThreadCharacteristicsFn revert = nullptr;
+
+    ProAudioMmcss() = default;
+    ProAudioMmcss(const ProAudioMmcss&) = delete;
+    ProAudioMmcss& operator=(const ProAudioMmcss&) = delete;
+    ~ProAudioMmcss() { release(); }
+
+    template <typename Fn>
+    static Fn procAddress(HMODULE mod, const char* name, const char* alt = nullptr) {
+        FARPROC raw = GetProcAddress(mod, name);
+        if (!raw && alt) raw = GetProcAddress(mod, alt);
+        Fn fn = nullptr;
+        static_assert(sizeof(fn) == sizeof(raw), "function pointer size");
+        std::memcpy(&fn, &raw, sizeof(fn));
+        return fn;
+    }
+
+    bool acquire() {
+        lastError = 0;
+        module = LoadLibraryW(L"avrt.dll");
+        if (!module) {
+            lastError = GetLastError();
+            return false;
+        }
+        // x86 stdcall exports may be decorated on some builds; try both names.
+        auto setChar = procAddress<AvSetMmThreadCharacteristicsWFn>(
+            module, "AvSetMmThreadCharacteristicsW", "_AvSetMmThreadCharacteristicsW@8");
+        auto setPri = procAddress<AvSetMmThreadPriorityFn>(module, "AvSetMmThreadPriority",
+                                                           "_AvSetMmThreadPriority@8");
+        revert = procAddress<AvRevertMmThreadCharacteristicsFn>(
+            module, "AvRevertMmThreadCharacteristics", "_AvRevertMmThreadCharacteristics@4");
+        if (!setChar || !setPri || !revert) {
+            lastError = ERROR_PROC_NOT_FOUND;
+            release();
+            return false;
+        }
+        DWORD idx = 0;
+        task = setChar(L"Pro Audio", &idx);
+        if (!task) {
+            lastError = GetLastError();
+            release();
+            return false;
+        }
+        taskIndex = idx;
+        critical = setPri(task, kAvrtPriorityCritical) != FALSE;
+        return true;
+    }
+
+    void release() {
+        if (revert && task) revert(task);
+        task = nullptr;
+        revert = nullptr;
+        if (module) {
+            FreeLibrary(module);
+            module = nullptr;
+        }
+    }
+};
+
 inline DWORD WINAPI audioThreadProc(LPVOID param) {
     HelperContext& ctx = *reinterpret_cast<HelperContext*>(param);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+    // MMCSS "Pro Audio" + AVRT_PRIORITY_CRITICAL; THREAD_PRIORITY_TIME_CRITICAL
+    // fallback when avrt.dll / MMCSS is unavailable.
+    ProAudioMmcss mmcss;
+    if (mmcss.acquire()) {
+        JPB_HLOG("audio thread: MMCSS Pro Audio priority (taskIndex=%lu, AVRT_PRIORITY_CRITICAL=%d)",
+                 static_cast<unsigned long>(mmcss.taskIndex), mmcss.critical ? 1 : 0);
+    } else {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        JPB_HLOG("audio thread: MMCSS Pro Audio unavailable (err=%lu) -> "
+                 "THREAD_PRIORITY_TIME_CRITICAL fallback",
+                 static_cast<unsigned long>(mmcss.lastError));
+    }
 
     AudioScratch sc;
     if (!allocAudioScratch(sc)) {
         markThreadCrash(ctx, 0xE0000001u);
+        mmcss.release();
         return 1;
     }
 
     SharedState& s = *ctx.shm;
+    AudioSpinChannel& sp = s.spin;
     HANDLE handles[2] = {ctx.audioReqEvent, ctx.audioStopEvent};
     uint64_t lastSeq = 0;
+    uint32_t zeroedIns = kMaxChannels + 1;  // silence buffers cleared once (and on channel change)
+    bool spinNext = true;                   // idle-timeout loops skip the request spin
 
     for (;;) {
-        DWORD w = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-        if (w == WAIT_OBJECT_0 + 1) break;
-        if (w != WAIT_OBJECT_0) continue;
+        if (ctx.shutdown.load(std::memory_order_acquire)) break;
 
-        AudioChannel& ac = s.audio;
-        const uint64_t seq = load64(ac.requestSeq, std::memory_order_acquire);
-        if (seq == 0 || seq == lastSeq) continue;
+        uint64_t seq = 0;
+        bool fromSpin = false;
+
+        // ---- 1) user-mode spin for the next request ------------------------
+        // Only while the plug-in is started (mains on); an idle / stopped
+        // helper goes straight to the kernel wait so it never burns a core.
+        if (spinNext && ctx.audioActive.load(std::memory_order_acquire)) {
+            const uint64_t spinDeadline = audioQpcNow() + audioQpcTicksForUs(kAudioHelperSpinMaxUs);
+            uint32_t iters = 0;
+            for (;;) {
+                seq = helperPeekAudioSeq(s);
+                if (seq != 0 && seq != lastSeq) {
+                    fromSpin = true;
+                    break;
+                }
+                audioCpuPause();
+                if ((++iters & 63u) == 0) {
+                    if (ctx.shutdown.load(std::memory_order_acquire)) break;
+                    if (audioQpcNow() >= spinDeadline) break;
+                }
+            }
+            if (ctx.shutdown.load(std::memory_order_acquire)) break;
+        }
+
+        if (seq == 0 || seq == lastSeq) {
+            // ---- 2) sleep transition (Dekker seq_cst sleep/wake handshake) --
+            seq = 0;
+            fromSpin = false;
+            helperSetAudioWaiterSleeping(s);
+            seq = helperRecheckAudioSeq(s, lastSeq);
+            if (seq != 0) {
+                helperClearAudioWaiterSleeping(s);
+            } else {
+                const DWORD w = WaitForMultipleObjects(2, handles, FALSE, kAudioHelperWaitMs);
+                helperClearAudioWaiterSleeping(s);
+                if (w == WAIT_OBJECT_0 + 1) break;  // audioStopEvent
+                if (w == WAIT_OBJECT_0 || w == WAIT_TIMEOUT) {
+                    if (WaitForSingleObject(ctx.audioStopEvent, 0) == WAIT_OBJECT_0) break;
+                    seq = helperPeekAudioSeq(s);
+                    // after an idle wait timeout skip the spin until a request arrives
+                    spinNext = (w == WAIT_OBJECT_0) || (seq != 0 && seq != lastSeq);
+                } else {
+                    break;  // wait failed (handle closed) -> exit, never hang
+                }
+                if (seq == 0 || seq == lastSeq) continue;
+            }
+        }
         lastSeq = seq;
+        if (fromSpin)
+            sp.audioSpinBlocks = load64(sp.audioSpinBlocks, std::memory_order_relaxed) + 1;
+        else
+            sp.audioSleepBlocks = load64(sp.audioSleepBlocks, std::memory_order_relaxed) + 1;
 
         if (ctx.pluginDead.load(std::memory_order_acquire) || !ctx.effect) {
-            store32(ac.status, kAudioCrashed, std::memory_order_relaxed);
-            store64(ac.doneSeq, seq, std::memory_order_release);
+            helperFinishAudioBlock(s, seq, kAudioCrashed, 0);
             SetEvent(ctx.audioAckEvent);
             continue;
         }
 
-        const uint32_t flags = load32(ac.flags, std::memory_order_relaxed);
-        uint32_t n = load32(ac.numSamples, std::memory_order_relaxed);
+        const uint32_t flags = load32(sp.audioFlags, std::memory_order_relaxed);
+        uint32_t n = load32(sp.audioNumSamples, std::memory_order_relaxed);
         if (n > kMaxBlockSize) n = kMaxBlockSize;
         const uint32_t ins = std::min<uint32_t>(load32(s.header.numInputs), kMaxChannels);
         const uint32_t outs = std::min<uint32_t>(load32(s.header.numOutputs), kMaxChannels);
@@ -804,8 +977,7 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
         if (ctx.pluginDead.load(std::memory_order_acquire)) {
             silenceOutputs(ctx, n, useDouble);
             markThreadCrash(ctx, s.audio.reserved);
-            store32(ac.status, kAudioCrashed, std::memory_order_relaxed);
-            store64(ac.doneSeq, seq, std::memory_order_release);
+            helperFinishAudioBlock(s, seq, kAudioCrashed, 0);
             SetEvent(ctx.audioAckEvent);
             continue;
         }
@@ -834,6 +1006,8 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
         }
 
         // 3) build planar pointer tables pointing straight at the shared buffers
+        //    (zero-copy: the plug-in reads ab.in* and writes ab.out* in place;
+        //    there is no local staging copy on the helper side)
         AudioBuffers& ab = s.audioBufs;
         for (uint32_t ch = 0; ch < kMaxChannels; ++ch) {
             sc.inF[ch] = (ch < ins) ? ab.inF[ch] : sc.zeroInF[ch];
@@ -841,10 +1015,14 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
             sc.inD[ch] = (ch < ins) ? ab.inD[ch] : sc.zeroInD[ch];
             sc.outD[ch] = (ch < outs) ? ab.outD[ch] : sc.zeroOutD[ch];
         }
-        // zero unused input channels so the plug-in never reads garbage
-        for (uint32_t ch = ins; ch < kMaxChannels; ++ch) {
-            std::memset(sc.zeroInF[ch], 0, sizeof(float) * n);
-            std::memset(sc.zeroInD[ch], 0, sizeof(double) * n);
+        // Zero the unused-input silence buffers once (and again only when the
+        // channel count changes) instead of re-clearing them on every block.
+        if (ins != zeroedIns) {
+            for (uint32_t ch = ins; ch < kMaxChannels; ++ch) {
+                std::memset(sc.zeroInF[ch], 0, sizeof(float) * kMaxBlockSize);
+                std::memset(sc.zeroInD[ch], 0, sizeof(double) * kMaxBlockSize);
+            }
+            zeroedIns = ins;
         }
 
         DWORD crashCode = 0;
@@ -887,26 +1065,26 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
             ctx.pluginDead.store(true, std::memory_order_release);
             s.header.pluginCrashed = 1;
             fetchOr32(s.header.status, kStCrashed | kStError, std::memory_order_acq_rel);
-            store32(ac.status, kAudioCrashed, std::memory_order_relaxed);
-            ac.reserved = static_cast<uint64_t>(crashCode);
-            store64(ac.doneSeq, seq, std::memory_order_release);
+            s.audio.reserved = static_cast<uint64_t>(crashCode);
+            helperFinishAudioBlock(s, seq, kAudioCrashed, 0);
             SetEvent(ctx.audioAckEvent);
             continue;
         }
 
-        LARGE_INTEGER t1, freq;
+        LARGE_INTEGER t1;
         QueryPerformanceCounter(&t1);
-        QueryPerformanceFrequency(&freq);
-        uint64_t ns = freq.QuadPart > 0
-                          ? static_cast<uint64_t>((t1.QuadPart - t0.QuadPart) * 1000000000LL / freq.QuadPart)
-                          : 0;
-        ac.processTimeNs = ns;
-        store32(ac.status, kAudioOk, std::memory_order_relaxed);
-        store64(ac.doneSeq, seq, std::memory_order_release);
+        const uint64_t freq = audioQpcFrequency();
+        const uint64_t ns =
+            freq > 0
+                ? static_cast<uint64_t>((t1.QuadPart - t0.QuadPart) * 1000000000LL /
+                                        static_cast<LONGLONG>(freq))
+                : 0;
+        helperFinishAudioBlock(s, seq, kAudioOk, ns);
         SetEvent(ctx.audioAckEvent);
     }
 
     freeAudioScratch(sc);
+    mmcss.release();
     return 0;
 }
 
@@ -1171,6 +1349,10 @@ inline void serviceControlRequest(HelperContext& ctx) {
                     break;
                 }
                 case CallKind::kMainsChanged:
+                    // audioActive gates the helper's user-mode request spin:
+                    // started -> short spin before sleeping, stopped -> sleep at once.
+                    ctx.audioActive.store(value != 0, std::memory_order_release);
+                    helperSetAudioActive(s, value != 0);
                     if (value != 0) {
                         e->dispatcher(e, effMainsChanged, 0, 1, nullptr, 0.0f);
                         e->dispatcher(e, effStartProcess, 0, 0, nullptr, 0.0f);
@@ -1975,12 +2157,17 @@ inline int runHelperMode(const Args& args) {
     // ---- shutdown ---------------------------------------------------------
     fetchOr32(s.header.status, kStShuttingDown, std::memory_order_acq_rel);
     ctx.shutdown.store(true, std::memory_order_release);
+    ctx.audioActive.store(false, std::memory_order_release);
+    helperSetAudioActive(s, false);
     SetEvent(ctx.stopEvent);
     if (ctx.audioStopEvent) SetEvent(ctx.audioStopEvent);
 
     if (ctx.audioThread) {
         WaitForSingleObject(ctx.audioThread, 2000);
         CloseHandle(ctx.audioThread);
+        JPB_HLOG("audio handshake: spinBlocks=%llu sleepBlocks=%llu",
+                 static_cast<unsigned long long>(load64(s.spin.audioSpinBlocks, std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(load64(s.spin.audioSleepBlocks, std::memory_order_relaxed)));
     }
     if (ctx.guiThread) {
         // gui thread waits on stopEvent too; give it time to close editor

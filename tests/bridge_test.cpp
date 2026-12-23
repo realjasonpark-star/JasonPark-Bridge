@@ -21,11 +21,14 @@
 #include "PeUtil.h"
 #include "Vst2Abi.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace jpb;
@@ -62,7 +65,7 @@ static void section(const char* name) { std::printf("\n== %s ==\n", name); }
 // ---------------------------------------------------------------------------
 static void testProtocolAbi() {
     section("BridgeProtocol ABI x86/x64 layout");
-    CHECK_EQ(sizeof(SharedState), std::size_t{877696});
+    CHECK_EQ(sizeof(SharedState), std::size_t{877824});
     CHECK_EQ(offsetof(SharedState, header), std::size_t{0});
     CHECK_EQ(offsetof(SharedState, call), std::size_t{128});
     CHECK_EQ(offsetof(SharedState, gui), std::size_t{512});
@@ -75,6 +78,7 @@ static void testProtocolAbi() {
     CHECK_EQ(offsetof(SharedState, midiIn), std::size_t{25600});
     CHECK_EQ(offsetof(SharedState, midiOut), std::size_t{58432});
     CHECK_EQ(offsetof(SharedState, audioBufs), std::size_t{91264});
+    CHECK_EQ(offsetof(SharedState, spin), std::size_t{877696});
     CHECK_EQ(offsetof(Header, seq), std::size_t{40});
     CHECK_EQ(offsetof(Header, parentPid), std::size_t{32});
     CHECK_EQ(offsetof(Header, pluginCrashed), std::size_t{20});
@@ -94,17 +98,19 @@ static void testProtocolAbi() {
     CHECK_EQ(sizeof(ParamQueue), std::size_t{8256});
     CHECK_EQ(sizeof(MidiQueue), std::size_t{32832});
     CHECK_EQ(sizeof(AudioBuffers), std::size_t{786432});
+    CHECK_EQ(sizeof(AudioSpinChannel), std::size_t{128});
     CHECK_EQ(sizeof(MidiEventSlot), std::size_t{32});
     CHECK_EQ(sizeof(ParamChangeSlot), std::size_t{16});
     CHECK_EQ(kProtocolMagic, 0x4A504231u);
-    CHECK_EQ(kProtocolVersion, 0x00010000u);
+    CHECK_EQ(kProtocolVersion, 0x00010001u);
     // sanity: these are the same values the x86/x64 static_asserts demand
-    static_assert(sizeof(SharedState) == 877696, "SharedState size");
+    static_assert(sizeof(SharedState) == 877824, "SharedState size");
     static_assert(offsetof(SharedState, audioBufs) == 91264, "audioBufs offset");
+    static_assert(offsetof(SharedState, spin) == 877696, "spin offset");
     static_assert(offsetof(Header, useDouble) == 64, "useDouble offset");
     static_assert(sizeof(TimeInfoSnapshot) == 128, "TimeInfoSnapshot size");
-    std::printf("  sizeof(SharedState) = %zu, audioBufs @ %zu\n", sizeof(SharedState),
-                offsetof(SharedState, audioBufs));
+    std::printf("  sizeof(SharedState) = %zu, audioBufs @ %zu, spin @ %zu\n", sizeof(SharedState),
+                offsetof(SharedState, audioBufs), offsetof(SharedState, spin));
 }
 
 // ---------------------------------------------------------------------------
@@ -596,12 +602,15 @@ static void testSharedMemoryStateMachine() {
     // helper side: copy in->out, finish
     for (uint32_t ch = 0; ch < 2; ++ch)
         for (uint32_t i = 0; i < 8; ++i) st.audioBufs.outF[ch][i] = st.audioBufs.inF[ch][i] * 2.0f;
-    store32(st.audio.status, kAudioOk, std::memory_order_relaxed);
-    store64(st.audio.doneSeq, seq, std::memory_order_release);
+    helperFinishAudioBlock(st, seq, kAudioOk, 500);
     CHECK(isAudioBlockDone(st, seq));
     CHECK_EQ(completeAudioBlock(st, seq), kAudioOk);
     CHECK_EQ(st.audioBufs.outF[0][3], 0.5f);
     CHECK_EQ(st.audioBufs.outF[1][7], 1.0f);
+    CHECK_EQ(st.spin.audioSeq, seq);
+    CHECK_EQ(st.spin.audioDoneSeq, seq);
+    CHECK_EQ(st.spin.audioProcessTimeNs, 500u);
+    CHECK_EQ(st.audio.requestSeq, seq);  // legacy mirror still updated
     CHECK(classifyHealth(st, true, true, false, false) == BridgeHealth::kNotReady);
 
     // helper marks ready
@@ -628,8 +637,7 @@ static void testSharedMemoryStateMachine() {
     CHECK_EQ(st.header.ctrlTimeoutCount, 1u);
 
     // late reply still completes safely
-    store32(st.audio.status, kAudioOk, std::memory_order_relaxed);
-    store64(st.audio.doneSeq, seq2, std::memory_order_release);
+    helperFinishAudioBlock(st, seq2, kAudioOk, 0);
     CHECK_EQ(completeAudioBlock(st, seq2), kAudioOk);
     CHECK(classifyHealth(st, true, true, false, false) == BridgeHealth::kOk);
 
@@ -640,6 +648,8 @@ static void testSharedMemoryStateMachine() {
     CHECK(isAudioBlockDone(st, seq3));
     CHECK_EQ(completeAudioBlock(st, seq3), kAudioCrashed);
     CHECK_EQ(st.audio.reserved, 0xC0000005u);
+    CHECK_EQ(st.spin.audioStatus, kAudioCrashed);
+    CHECK_EQ(st.spin.audioDoneSeq, seq3);
     CHECK(classifyHealth(st, true, true, false, false) == BridgeHealth::kPluginCrashed);
     CHECK(classifyHealth(st, false, true, false, false) == BridgeHealth::kPluginCrashed);
 
@@ -666,6 +676,189 @@ static void testSharedMemoryStateMachine() {
     st.chunk.reqSeq = 5;
     st.chunk.doneSeq = 5;
     CHECK_EQ(st.chunk.bytes, 1234u);
+}
+
+// ---------------------------------------------------------------------------
+//  6b. v1.2 low-latency hybrid spin-wait handshake (state machine + races)
+// ---------------------------------------------------------------------------
+static void testLowLatencySpinWait() {
+    section("v1.2 hybrid spin-wait handshake / sequence sync");
+
+    // --- cache-line isolation + layout -------------------------------------
+    CHECK_EQ(sizeof(AudioSpinChannel), std::size_t{128});
+    CHECK_EQ(alignof(AudioSpinChannel), std::size_t{64});
+    CHECK_EQ(offsetof(SharedState, spin), std::size_t{877696});
+    CHECK_EQ(sizeof(SharedState), std::size_t{877824});
+    CHECK_EQ(offsetof(AudioSpinChannel, audioSeq), std::size_t{0});
+    CHECK_EQ(offsetof(AudioSpinChannel, audioNumSamples), std::size_t{8});
+    CHECK_EQ(offsetof(AudioSpinChannel, audioFlags), std::size_t{12});
+    CHECK_EQ(offsetof(AudioSpinChannel, audioDoneSeq), std::size_t{64});
+    CHECK_EQ(offsetof(AudioSpinChannel, audioStatus), std::size_t{72});
+    CHECK_EQ(offsetof(AudioSpinChannel, audioWaiterSleeping), std::size_t{76});
+    CHECK_EQ(offsetof(AudioSpinChannel, audioProcessTimeNs), std::size_t{80});
+    CHECK_EQ(offsetof(AudioSpinChannel, audioHelperActive), std::size_t{88});
+    CHECK_EQ(offsetof(AudioSpinChannel, audioSpinBlocks), std::size_t{96});
+    // host-written request flag and helper-written completion flag must not
+    // share a cache line (no false sharing between the two pollers)
+    CHECK((offsetof(AudioSpinChannel, audioSeq) / 64) !=
+          (offsetof(AudioSpinChannel, audioDoneSeq) / 64));
+    CHECK((offsetof(AudioSpinChannel, audioDoneSeq) / 64) ==
+          (offsetof(AudioSpinChannel, audioWaiterSleeping) / 64));
+    CHECK((offsetof(SharedState, spin) % 64) == 0);
+    // spin budgets: host 80~150 us window, helper 150 us (active only)
+    CHECK(kAudioHostSpinMaxUs >= 80u && kAudioHostSpinMaxUs <= 150u);
+    CHECK_EQ(kAudioHostSpinMaxUs, 120u);
+    CHECK_EQ(kAudioHelperSpinMaxUs, 150u);
+    CHECK_EQ(kAudioHelperWaitMs, 10u);
+
+    static SharedState s;
+    initSharedState(s, 4242, 48000, 512, 2, 2);
+    // fresh state: no request, no completion, helper not sleeping yet
+    CHECK_EQ(s.spin.audioSeq, 0u);
+    CHECK_EQ(s.spin.audioDoneSeq, 0u);
+    CHECK_EQ(s.spin.audioWaiterSleeping, 0u);
+    CHECK_EQ(s.spin.audioHelperActive, 0u);
+
+    // --- fast path: helper is spinning (waiterSleeping == 0) ---------------
+    // host publishes -> must NOT need SetEvent(audioReq)
+    const uint64_t seq1 = beginAudioBlock(s, 64, kAudioDouble);
+    CHECK_EQ(seq1, 1u);
+    CHECK(!hostMustSignalAudioReq(s));
+    // legacy AudioChannel mirror is kept in sync
+    CHECK_EQ(s.audio.requestSeq, 1u);
+    CHECK_EQ(s.audio.numSamples, 64u);
+    CHECK_EQ(s.audio.flags, static_cast<uint32_t>(kAudioDouble));
+    // helper polls with acquire and reads the published fields
+    CHECK_EQ(helperPeekAudioSeq(s), 1u);
+    CHECK_EQ(s.spin.audioNumSamples, 64u);
+    CHECK_EQ(s.spin.audioFlags, static_cast<uint32_t>(kAudioDouble));
+    CHECK(!isAudioBlockDone(s, seq1));
+    // helper finishes; host observes doneSeq without any kernel event
+    helperFinishAudioBlock(s, seq1, kAudioOk, 12345);
+    CHECK(isAudioBlockDone(s, seq1));
+    CHECK_EQ(completeAudioBlock(s, seq1), kAudioOk);
+    CHECK_EQ(s.spin.audioProcessTimeNs, 12345u);
+    CHECK_EQ(s.spin.audioDoneSeq, 1u);
+
+    // --- sleeping path: helper announced it is blocked ---------------------
+    helperSetAudioWaiterSleeping(s);
+    CHECK_EQ(s.spin.audioWaiterSleeping, 1u);
+    CHECK(hostMustSignalAudioReq(s));  // host must SetEvent(audioReq)
+    const uint64_t seq2 = beginAudioBlock(s, 32, 0);
+    CHECK_EQ(seq2, 2u);
+    CHECK(hostMustSignalAudioReq(s));
+    CHECK(!isAudioBlockDone(s, seq2));
+    // helper wakes on the event, polls, clears the sleeping flag
+    CHECK_EQ(helperPeekAudioSeq(s), 2u);
+    helperClearAudioWaiterSleeping(s);
+    CHECK(!hostMustSignalAudioReq(s));
+    helperFinishAudioBlock(s, seq2, kAudioOk, 700);
+    CHECK_EQ(completeAudioBlock(s, seq2), kAudioOk);
+
+    // --- race invariant A: no request between flag store and re-check ------
+    helperSetAudioWaiterSleeping(s);
+    CHECK_EQ(helperRecheckAudioSeq(s, 2), 0u);  // safe to block
+    helperClearAudioWaiterSleeping(s);
+
+    // --- race invariant B: host publishes between the helper's flag store
+    //     and its re-check -> helper sees it and never blocks (no lost wakeup)
+    helperSetAudioWaiterSleeping(s);
+    const uint64_t seq3 = beginAudioBlock(s, 16, 0);
+    CHECK_EQ(seq3, 3u);
+    CHECK_EQ(helperRecheckAudioSeq(s, 2), 3u);
+    helperClearAudioWaiterSleeping(s);
+    helperFinishAudioBlock(s, seq3, kAudioOk, 10);
+    CHECK_EQ(completeAudioBlock(s, seq3), kAudioOk);
+
+    // --- race invariant C: host checks the sleep flag (sees 0, skips
+    //     SetEvent) BEFORE the helper sets it; the helper's re-check must
+    //     still observe the request or the wakeup would be lost ------------
+    const uint64_t seq4 = beginAudioBlock(s, 8, 0);
+    CHECK(!hostMustSignalAudioReq(s));  // host skips SetEvent(audioReq)
+    helperSetAudioWaiterSleeping(s);
+    CHECK_EQ(helperRecheckAudioSeq(s, 3), seq4);  // helper sees it, stays awake
+    helperClearAudioWaiterSleeping(s);
+    helperFinishAudioBlock(s, seq4, kAudioOk, 5);
+    CHECK_EQ(completeAudioBlock(s, seq4), kAudioOk);
+
+    // --- crash path publishes through the spin channel too -----------------
+    const uint64_t seq5 = beginAudioBlock(s, 8, 0);
+    markPluginCrashed(s, seq5, 0xC0000005u);
+    CHECK(isAudioBlockDone(s, seq5));
+    CHECK_EQ(completeAudioBlock(s, seq5), kAudioCrashed);
+    CHECK_EQ(s.spin.audioStatus, kAudioCrashed);
+    CHECK_EQ(s.spin.audioDoneSeq, seq5);
+    // a stale doneSeq never completes a newer request
+    const uint64_t seq6 = beginAudioBlock(s, 8, 0);
+    CHECK(!isAudioBlockDone(s, seq6));
+    CHECK_EQ(completeAudioBlock(s, seq6), kAudioBadRequest);
+}
+
+// ---------------------------------------------------------------------------
+//  6c. v1.2 handshake across two threads (host thread <-> helper thread)
+// ---------------------------------------------------------------------------
+static void testSpinWaitTwoThreads() {
+    section("v1.2 spin-wait handshake (host/helper threads, 2000 blocks)");
+    static SharedState s;
+    initSharedState(s, 77, 48000, 512, 2, 2);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> processed{0};
+    std::atomic<uint64_t> spinHits{0};
+    std::atomic<uint64_t> sleepHits{0};
+
+    std::thread helper([&] {
+        uint64_t last = 0;
+        while (!stop.load(std::memory_order_acquire)) {
+            uint64_t seq = helperPeekAudioSeq(s);
+            bool fromSpin = true;
+            if (seq == 0 || seq == last) {
+                fromSpin = false;
+                helperSetAudioWaiterSleeping(s);
+                seq = helperRecheckAudioSeq(s, last);
+                helperClearAudioWaiterSleeping(s);
+                if (seq == 0) {
+                    // emulate the kernel sleep; the real helper waits on the
+                    // auto-reset event here
+                    std::this_thread::yield();
+                    seq = helperPeekAudioSeq(s);
+                }
+                if (seq == 0 || seq == last) continue;
+            }
+            last = seq;
+            if (fromSpin) spinHits.fetch_add(1, std::memory_order_relaxed);
+            else sleepHits.fetch_add(1, std::memory_order_relaxed);
+            helperFinishAudioBlock(s, seq, kAudioOk, 42);
+            processed.fetch_add(1, std::memory_order_release);
+        }
+    });
+
+    bool ok = true;
+    const uint32_t kBlocks = 2000;
+    uint64_t direct = 0, signaled = 0;
+    for (uint32_t i = 0; i < kBlocks && ok; ++i) {
+        const uint64_t seq = beginAudioBlock(s, 64, 0);
+        if (hostMustSignalAudioReq(s)) ++signaled;
+        else ++direct;
+        const auto start = std::chrono::steady_clock::now();
+        while (!isAudioBlockDone(s, seq)) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::seconds(3)) {
+                ok = false;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        if (ok && completeAudioBlock(s, seq) != kAudioOk) ok = false;
+    }
+    stop.store(true, std::memory_order_release);
+    helper.join();
+    CHECK(ok);
+    CHECK_EQ(processed.load(std::memory_order_acquire), static_cast<uint64_t>(kBlocks));
+    CHECK_EQ(static_cast<uint64_t>(direct + signaled), static_cast<uint64_t>(kBlocks));
+    CHECK_EQ(spinHits.load() + sleepHits.load(), static_cast<uint64_t>(kBlocks));
+    std::printf("  blocks=%u direct=%llu signaled=%llu spinHits=%llu sleepHits=%llu\n", kBlocks,
+                static_cast<unsigned long long>(direct), static_cast<unsigned long long>(signaled),
+                static_cast<unsigned long long>(spinHits.load()),
+                static_cast<unsigned long long>(sleepHits.load()));
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +896,8 @@ int main() {
     testFuidAndModuleInfo();
     testPeParser();
     testSharedMemoryStateMachine();
+    testLowLatencySpinWait();
+    testSpinWaitTwoThreads();
     testJsonUtil();
     std::printf("\n----------------------------------------\n");
     std::printf("PASS %d   FAIL %d\n", g_pass, g_fail);

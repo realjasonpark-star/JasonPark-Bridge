@@ -9,9 +9,13 @@
 //    * Every section is alignas(64) and has an explicit, hand-counted layout so
 //      the offsets and total size are bit-identical on x86 and x64.
 //    * Audio thread: zero allocations, zero locks. One request is in flight at
-//      a time and is handed over with auto-reset Win32 events (no busy wait).
-//    * All cross-thread/cross-process mutations use acquire/release semantics
-//      through std::atomic_ref (fields remain plain data in memory).
+//      a time. v1.2 hands the block over with a cache-line-isolated hybrid
+//      spin-wait handshake (AudioSpinChannel): the host and helper poll two
+//      user-mode sequence flags and only fall back to the auto-reset Win32
+//      events (audioReq/audioAck) when the helper is actually blocked.
+//    * All cross-thread/cross-process mutations use acquire/release (and
+//      seq_cst where the sleep/wake handshake requires it) through
+//      std::atomic_ref (fields remain plain data in memory).
 // ============================================================================
 #pragma once
 
@@ -24,7 +28,7 @@
 namespace jpb {
 
 inline constexpr uint32_t kProtocolMagic   = 0x4A504231u;  // 'JPB1'
-inline constexpr uint32_t kProtocolVersion = 0x00010000u;  // major 1, minor 0
+inline constexpr uint32_t kProtocolVersion = 0x00010001u;  // major 1, minor 1 (v1.2: AudioSpinChannel)
 
 inline constexpr uint32_t kMaxChannels           = 8;
 inline constexpr uint32_t kMaxBlockSize          = 4096;
@@ -368,7 +372,57 @@ struct alignas(64) AudioBuffers {
 };
 
 // ---------------------------------------------------------------------------
-//  Full shared block - 877696 bytes
+//  v1.2 low-latency audio handshake - 128 bytes (2 dedicated cache lines)
+//
+//  v1.0/1.1 made every audio block pay two kernel transitions through the
+//  auto-reset events audioReq/audioAck. v1.2 moves the hot handshake onto two
+//  cache-line-isolated sequence flags that each side polls in user mode:
+//
+//    line 0 (offset 0..63)   written by the HOST   -> polled by the helper
+//      audioSeq              request sequence (seq_cst publish)
+//      audioNumSamples       block length
+//      audioFlags            AudioBlockFlags
+//    line 1 (offset 64..127) written by the HELPER -> polled by the host
+//      audioDoneSeq          completion sequence (release store)
+//      audioStatus           AudioStatus
+//      audioWaiterSleeping   1 while the helper is blocked in WaitForMultipleObjects
+//      audioProcessTimeNs    helper measured DSP time
+//      audioHelperActive     1 while the plug-in is started (mains on)
+//      audioSpinBlocks /
+//      audioSleepBlocks      diagnostic: blocks picked up from spin / kernel wait
+//
+//  Host and helper never write the same cache line, so the polling does not
+//  bounce a line between cores. AudioChannel (offset 576) keeps its original
+//  layout for ABI compatibility and mirrors the host-side request fields for
+//  diagnostics; its doneSeq/status are only touched on cold crash paths.
+//
+//  Sleep/wake (Dekker, seq_cst on both sides - no lost wakeup):
+//    host  : store audioSeq = seq (seq_cst); load audioWaiterSleeping (seq_cst)
+//            -> nonzero: SetEvent(audioReq); zero: helper is spinning and will
+//               observe audioSeq, skip the kernel transition.
+//    helper: store audioWaiterSleeping = 1 (seq_cst); load audioSeq (seq_cst)
+//            -> new seq: do not sleep; else WaitForMultipleObjects(...).
+// ---------------------------------------------------------------------------
+struct alignas(64) AudioSpinChannel {
+    // -- line 0 (0..63): host writes, helper polls --
+    uint64_t audioSeq;            // 0   latest request sequence (seq_cst)
+    uint32_t audioNumSamples;     // 8
+    uint32_t audioFlags;          // 12  AudioBlockFlags
+    uint64_t pad0[6];             // 16..63
+    // -- line 1 (64..127): helper writes, host polls --
+    uint64_t audioDoneSeq;        // 64  latest completed sequence (release)
+    uint32_t audioStatus;         // 72  AudioStatus
+    uint32_t audioWaiterSleeping; // 76  1 = helper blocked on the kernel event
+    uint64_t audioProcessTimeNs;  // 80  helper measured
+    uint32_t audioHelperActive;   // 88  1 = plug-in started (mains on)
+    uint32_t audioDroppedMidi;    // 92
+    uint64_t audioSpinBlocks;     // 96  diagnostic: blocks picked up from spin
+    uint64_t audioSleepBlocks;    // 104 diagnostic: blocks picked up after kernel wait
+    uint64_t pad1[2];             // 112..127
+};
+
+// ---------------------------------------------------------------------------
+//  Full shared block - 877824 bytes (v1.0-1.1 prefix 877696 + v1.2 spin 128)
 // ---------------------------------------------------------------------------
 struct alignas(64) SharedState {
     Header header;           // 0
@@ -383,6 +437,7 @@ struct alignas(64) SharedState {
     MidiQueue  midiIn;       // 25600
     MidiQueue  midiOut;      // 58432
     AudioBuffers audioBufs;  // 91264
+    AudioSpinChannel spin;   // 877696  (v1.2, 2 cache lines)
 };
 
 // ---------------------------------------------------------------------------
@@ -398,7 +453,8 @@ static_assert(sizeof(ParamState) == 8256, "ParamState must be 8256 bytes");
 static_assert(sizeof(ParamQueue) == 8256, "ParamQueue must be 8256 bytes");
 static_assert(sizeof(MidiQueue) == 32832, "MidiQueue must be 32832 bytes");
 static_assert(sizeof(AudioBuffers) == 786432, "AudioBuffers must be 786432 bytes");
-static_assert(sizeof(SharedState) == 877696, "SharedState must be 877696 bytes");
+static_assert(sizeof(AudioSpinChannel) == 128, "AudioSpinChannel must be 128 bytes");
+static_assert(sizeof(SharedState) == 877824, "SharedState must be 877824 bytes");
 
 static_assert(offsetof(Header, magic) == 0, "Header::magic");
 static_assert(offsetof(Header, seq) == 40, "Header::seq");
@@ -439,9 +495,30 @@ static_assert(offsetof(SharedState, paramOut) == 17344, "SharedState::paramOut")
 static_assert(offsetof(SharedState, midiIn) == 25600, "SharedState::midiIn");
 static_assert(offsetof(SharedState, midiOut) == 58432, "SharedState::midiOut");
 static_assert(offsetof(SharedState, audioBufs) == 91264, "SharedState::audioBufs");
+static_assert(offsetof(SharedState, spin) == 877696, "SharedState::spin");
 
 static_assert((offsetof(SharedState, audioBufs) % 64) == 0, "audioBufs must be cache aligned");
+static_assert((offsetof(SharedState, spin) % 64) == 0, "spin must be cache aligned");
 static_assert(sizeof(SharedState) % 64 == 0, "SharedState must be a multiple of 64 bytes");
+
+static_assert(offsetof(AudioSpinChannel, audioSeq) == 0, "AudioSpinChannel::audioSeq");
+static_assert(offsetof(AudioSpinChannel, audioNumSamples) == 8, "AudioSpinChannel::audioNumSamples");
+static_assert(offsetof(AudioSpinChannel, audioFlags) == 12, "AudioSpinChannel::audioFlags");
+static_assert(offsetof(AudioSpinChannel, audioDoneSeq) == 64, "AudioSpinChannel::audioDoneSeq");
+static_assert(offsetof(AudioSpinChannel, audioStatus) == 72, "AudioSpinChannel::audioStatus");
+static_assert(offsetof(AudioSpinChannel, audioWaiterSleeping) == 76, "AudioSpinChannel::audioWaiterSleeping");
+static_assert(offsetof(AudioSpinChannel, audioProcessTimeNs) == 80, "AudioSpinChannel::audioProcessTimeNs");
+static_assert(offsetof(AudioSpinChannel, audioHelperActive) == 88, "AudioSpinChannel::audioHelperActive");
+static_assert(offsetof(AudioSpinChannel, audioSpinBlocks) == 96, "AudioSpinChannel::audioSpinBlocks");
+static_assert(alignof(AudioSpinChannel) == 64, "AudioSpinChannel must be cache-line aligned");
+// Producer (host) and consumer (helper) sequence flags must live on different
+// cache lines: host writes audioSeq (line 0), helper writes doneSeq (line 1).
+static_assert((offsetof(AudioSpinChannel, audioSeq) / 64) !=
+                  (offsetof(AudioSpinChannel, audioDoneSeq) / 64),
+              "request/completion flags must not share a cache line");
+static_assert((offsetof(AudioSpinChannel, audioDoneSeq) / 64) ==
+                  (offsetof(AudioSpinChannel, audioWaiterSleeping) / 64),
+              "doneSeq and waiterSleeping share the helper-written line");
 
 // ---------------------------------------------------------------------------
 //  Atomic access helpers (fields stay plain data in the mapping)
@@ -569,29 +646,92 @@ inline uint32_t paramRingCount(const ParamQueue& q) {
 }
 
 // ---------------------------------------------------------------------------
-//  Audio handshake helpers
+//  Audio handshake helpers (v1.2: hybrid user-mode spin-wait + kernel fallback)
 // ---------------------------------------------------------------------------
+// Spin budgets (microseconds). The host spins up to 120 us for the completion
+// flag so a typical DSP block is answered without any kernel wake-up; the
+// helper spins up to 150 us for the next request only while the plug-in is
+// started (mains on) and otherwise blocks on the kernel events immediately.
+inline constexpr uint32_t kAudioHostSpinMaxUs   = 120;  // host: max spin for audioDoneSeq
+inline constexpr uint32_t kAudioHelperSpinMaxUs = 150;  // helper: max idle spin (active only)
+inline constexpr uint32_t kAudioHelperWaitMs    = 10;   // helper: kernel wait slice (hang safety net)
+
 // Host side: publish inputs (already written to audioBufs / queues) and bump
-// the request sequence. Returns the new sequence number.
+// the request sequence. Returns the new sequence number. The seq_cst store of
+// audioSeq both publishes the request (release) and acts as the StoreLoad
+// barrier required by the Dekker sleep/wake handshake below.
 inline uint64_t beginAudioBlock(SharedState& s, uint32_t numSamples, uint32_t flags) {
-    AudioChannel& a = s.audio;
-    uint64_t seq = load64(a.requestSeq, std::memory_order_relaxed) + 1;
-    store32(a.numSamples, numSamples, std::memory_order_relaxed);
-    store32(a.flags, flags, std::memory_order_relaxed);
-    store32(a.status, kAudioOk, std::memory_order_relaxed);
-    store64(a.requestSeq, seq, std::memory_order_release);
+    AudioSpinChannel& sp = s.spin;
+    const uint64_t seq = load64(sp.audioSeq, std::memory_order_relaxed) + 1;
+    store32(sp.audioNumSamples, numSamples, std::memory_order_relaxed);
+    store32(sp.audioFlags, flags, std::memory_order_relaxed);
+    // Legacy AudioChannel mirror (host-owned on the hot path; diagnostics and
+    // v1.x readers). Its status/doneSeq are only written on cold crash paths.
+    store32(s.audio.numSamples, numSamples, std::memory_order_relaxed);
+    store32(s.audio.flags, flags, std::memory_order_relaxed);
+    store64(s.audio.requestSeq, seq, std::memory_order_relaxed);
+    store64(sp.audioSeq, seq, std::memory_order_seq_cst);
     fetchAdd64(s.header.seq, 1, std::memory_order_acq_rel);
     return seq;
 }
 
+// Host side: after beginAudioBlock(), true => the helper is asleep on the
+// kernel event and the host must SetEvent(audioReq). false => the helper is
+// spinning (or is about to re-check audioSeq in helperRecheckAudioSeq) and
+// will observe the request without a kernel transition.
+//   No lost wakeup: host does store(audioSeq, seq_cst) then load(waiterSleeping,
+//   seq_cst); helper does store(waiterSleeping=1, seq_cst) then load(audioSeq,
+//   seq_cst). In the seq_cst total order at least one side sees the other.
+inline bool hostMustSignalAudioReq(const SharedState& s) {
+    return load32(s.spin.audioWaiterSleeping, std::memory_order_seq_cst) != 0;
+}
+
 inline bool isAudioBlockDone(const SharedState& s, uint64_t seq) {
-    return load64(s.audio.doneSeq, std::memory_order_acquire) == seq;
+    return load64(s.spin.audioDoneSeq, std::memory_order_acquire) == seq;
 }
 
 // Host side: consume result. Returns AudioStatus.
 inline uint32_t completeAudioBlock(SharedState& s, uint64_t seq) {
-    if (load64(s.audio.doneSeq, std::memory_order_acquire) != seq) return kAudioBadRequest;
-    return load32(s.audio.status, std::memory_order_acquire);
+    if (load64(s.spin.audioDoneSeq, std::memory_order_acquire) != seq) return kAudioBadRequest;
+    return load32(s.spin.audioStatus, std::memory_order_acquire);
+}
+
+// Helper side: poll the request sequence (acquire).
+inline uint64_t helperPeekAudioSeq(const SharedState& s) {
+    return load64(s.spin.audioSeq, std::memory_order_acquire);
+}
+
+// Helper side: sleep transition step 1 - announce "I am going to block".
+inline void helperSetAudioWaiterSleeping(SharedState& s) {
+    store32(s.spin.audioWaiterSleeping, 1, std::memory_order_seq_cst);
+}
+
+// Helper side: sleep transition step 2 - re-check for a request published
+// between the last poll and step 1. Returns the pending seq or 0.
+inline uint64_t helperRecheckAudioSeq(const SharedState& s, uint64_t lastSeq) {
+    const uint64_t seq = load64(s.spin.audioSeq, std::memory_order_seq_cst);
+    return (seq != 0 && seq != lastSeq) ? seq : 0;
+}
+
+// Helper side: awake again (after WaitForMultipleObjects returned or the
+// re-check found a request).
+inline void helperClearAudioWaiterSleeping(SharedState& s) {
+    store32(s.spin.audioWaiterSleeping, 0, std::memory_order_seq_cst);
+}
+
+// Helper side: publish the completed block (status/time relaxed, then doneSeq
+// release store so the host's acquire load sees status and buffers).
+inline void helperFinishAudioBlock(SharedState& s, uint64_t seq, uint32_t status,
+                                   uint64_t processTimeNs) {
+    AudioSpinChannel& sp = s.spin;
+    store64(sp.audioProcessTimeNs, processTimeNs, std::memory_order_relaxed);
+    store32(sp.audioStatus, status, std::memory_order_relaxed);
+    store64(sp.audioDoneSeq, seq, std::memory_order_release);
+}
+
+// Helper side: publish whether the audio path is started (mains on).
+inline void helperSetAudioActive(SharedState& s, bool active) {
+    store32(s.spin.audioHelperActive, active ? 1u : 0u, std::memory_order_relaxed);
 }
 
 // Host side: record an RT timeout (helper did not answer in time).
@@ -612,6 +752,8 @@ inline void markPluginCrashed(SharedState& s, uint64_t seq, uint32_t code) {
     store32(s.audio.status, kAudioCrashed, std::memory_order_relaxed);
     s.audio.reserved = code;
     store64(s.audio.doneSeq, seq, std::memory_order_release);
+    store32(s.spin.audioStatus, kAudioCrashed, std::memory_order_relaxed);
+    store64(s.spin.audioDoneSeq, seq, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------
