@@ -87,6 +87,9 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(SMTG_RUN_VST_VALIDATOR OFF CACHE BOOL "" FORCE)
     set(SMTG_ADD_VST3_UTILITIES OFF CACHE BOOL "" FORCE)
     set(SMTG_ENABLE_VST3_EXAMPLES OFF CACHE BOOL "" FORCE)
+    # The SDK adds /MD to its own compile options unless this is ON, which
+    # clashes with our /MT objects (LNK2038 RuntimeLibrary mismatch).
+    set(SMTG_USE_STATIC_CRT ON CACHE BOOL "" FORCE)
 
     FetchContent_Declare(
         vst3sdk
