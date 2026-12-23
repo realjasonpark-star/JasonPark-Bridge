@@ -302,6 +302,26 @@ static void ensureModuleConfig() {
 }
 
 // ---------------------------------------------------------------------------
+//  v1.3 editor window mode helpers
+//
+//  "detached" (default, STABLE MODE)  : 32-bit plug-in editors open in a
+//      helper-owned top-level floating window (jBridge style). The host slot
+//      gets a tiny in-process control panel with a "show editor" button.
+//  "embedded" (v1.2.2 behaviour)      : helper container is attached into the
+//      host window with cross-process SetParent.
+//  x64 in-process plug-ins are always shown directly in the host slot (they
+//  live in the host process, so there is no cross-process issue to avoid).
+// ---------------------------------------------------------------------------
+static bool isHelperBackedConfig() {
+    const BridgeConfig& cfg = g_module.cfg;
+    return !(cfg.arch == "x64" && !cfg.sandboxX64);
+}
+
+static bool isStableDetachedUi() {
+    return jpb::isDetachedEditorMode(g_module.cfg) && isHelperBackedConfig();
+}
+
+// ---------------------------------------------------------------------------
 //  Parameter metadata
 // ---------------------------------------------------------------------------
 struct ParamMeta {
@@ -393,6 +413,7 @@ struct HelperClient {
     std::wstring ackName;
     SRWLOCK callLock = SRWLOCK_INIT;
     uint64_t reqCounter = 0;
+    uint64_t lastSentSeq = 0;   // v1.3: seq of the last request written to the call channel
     uint32_t rtTimeoutMs = kDefaultRtTimeoutMs;
     uint32_t ctrlTimeoutMs = kDefaultCtrlTimeoutMs;
     std::atomic<bool> faulted{false};
@@ -612,6 +633,22 @@ struct HelperClient {
         return true;
     }
 
+    // v1.3: make sure the helper has finished a previously timed-out request
+    // before the shared call channel is overwritten with a new one. Returns
+    // false when the helper stays busy (channel unusable right now).
+    bool waitChannelIdle(uint32_t timeoutMs) {
+        if (!shm || lastSentSeq == 0) return true;
+        if (load64(shm->call.ackSeq, std::memory_order_acquire) == lastSentSeq) return true;
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        for (;;) {
+            if (load64(shm->call.ackSeq, std::memory_order_acquire) == lastSentSeq) return true;
+            if (!checkAlive()) return false;
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) return false;
+            WaitForSingleObject(ctrlAck, static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, 25)));
+        }
+    }
+
     // Synchronous control RPC. Returns true when a valid reply was received.
     bool call(CallKind kind, int32_t index, int64_t value, float opt, const void* inData,
               uint32_t inBytes, const char* inText, int64_t& result, int32_t& result32,
@@ -621,9 +658,31 @@ struct HelperClient {
         if (!shm || !ctrlReq || !ctrlAck) return false;
         if (faulted.load(std::memory_order_acquire) && kind != CallKind::kShutdown) return false;
 
+        // v1.3: effMainsChanged(1)/effStartProcess (resume) may legitimately take
+        // several seconds in some 32-bit plug-ins (SynthEdit based synths such
+        // as Memorymoon block ~5 s inside resume). Give resume its own,
+        // generous deadline instead of the generic 5 s control timeout.
+        const uint32_t timeoutMs = (kind == CallKind::kMainsChanged)
+                                       ? std::max(ctrlTimeoutMs, kResumeTimeoutMs)
+                                       : ctrlTimeoutMs;
+
         AcquireSRWLockExclusive(&callLock);
+        const ULONGLONG callStart = GetTickCount64();
+        if (!waitChannelIdle(kind == CallKind::kMainsChanged ? kCtrlDrainTimeoutMs : timeoutMs)) {
+            if (!checkAlive()) {
+                faulted.store(true, std::memory_order_release);
+                lastError = "helper exited / crashed";
+            }
+            JPB_LOG("wrapper",
+                    "control call kind=%u index=%d: helper still busy with seq=%llu (drain timeout)",
+                    static_cast<unsigned>(kind), static_cast<int>(index),
+                    static_cast<unsigned long long>(lastSentSeq));
+            ReleaseSRWLockExclusive(&callLock);
+            return false;
+        }
         CallChannel& c = shm->call;
         const uint64_t seq = ++reqCounter;
+        lastSentSeq = seq;
         c.kind = static_cast<uint32_t>(kind);
         c.opcode = 0;
         c.index = index;
@@ -647,7 +706,7 @@ struct HelperClient {
         store64(c.reqSeq, seq, std::memory_order_release);
         SetEvent(ctrlReq);
 
-        const ULONGLONG deadline = GetTickCount64() + ctrlTimeoutMs;
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
         bool done = false;
         for (;;) {
             const ULONGLONG now = GetTickCount64();
@@ -668,12 +727,16 @@ struct HelperClient {
                         static_cast<unsigned>(kind), static_cast<int>(index),
                         exited.load() ? 1 : 0, crashed.load() ? 1 : 0);
             } else {
+                // v1.3: a timeout is NOT a permanent fault anymore. The helper
+                // keeps executing the request; its late reply is drained by
+                // waitChannelIdle() before the next call reuses the channel.
                 recordControlTimeout(*shm);
-                faulted.store(true, std::memory_order_release);
                 lastError = "control call timed out";
-                JPB_LOG("wrapper", "control call TIMEOUT: kind=%u index=%d opt=%.3f after %u ms -> faulted",
+                JPB_LOG("wrapper",
+                        "control call TIMEOUT: kind=%u index=%d opt=%.3f after %u ms "
+                        "(bridge stays alive; late reply drains before next call)",
                         static_cast<unsigned>(kind), static_cast<int>(index), static_cast<double>(opt),
-                        ctrlTimeoutMs);
+                        timeoutMs);
             }
             ReleaseSRWLockExclusive(&callLock);
             return false;
@@ -695,6 +758,12 @@ struct HelperClient {
         }
         ReleaseSRWLockExclusive(&callLock);
 
+        const ULONGLONG took = GetTickCount64() - callStart;
+        if (took >= 250) {
+            JPB_LOG("wrapper", "slow control call: kind=%u index=%d took %llu ms",
+                    static_cast<unsigned>(kind), static_cast<int>(index),
+                    static_cast<unsigned long long>(took));
+        }
         if (state == kCallCrashed) {
             faulted.store(true, std::memory_order_release);
             crashed.store(true, std::memory_order_release);
@@ -769,6 +838,7 @@ struct HelperClient {
                     static_cast<unsigned long long>(audioReqDirect));
         }
         audioBlocks = audioSpinHits = audioWaitFallbacks = audioReqEvents = audioReqDirect = 0;
+        lastSentSeq = 0;
         ready = false;
     }
 };
@@ -898,17 +968,7 @@ class BridgePlugView final : public IPlugView {
 public:
     explicit BridgePlugView(BridgeComponent* comp) : mComp(comp) {}
 
-    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
-        if (!obj) return kInvalidArgument;
-        if (FUnknownPrivate::iidEqual(iid, FUnknown::iid) ||
-            FUnknownPrivate::iidEqual(iid, IPlugView::iid)) {
-            addRef();
-            *obj = static_cast<IPlugView*>(this);
-            return kResultOk;
-        }
-        *obj = nullptr;
-        return kNoInterface;
-    }
+    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override;
     uint32 PLUGIN_API addRef() override {
         return static_cast<uint32>(mRefCount.fetch_add(1, std::memory_order_acq_rel) + 1);
     }
@@ -918,31 +978,18 @@ public:
         return r;
     }
 
-    tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override {
-        return (type && std::strcmp(type, kPlatformTypeHWND) == 0) ? kResultTrue : kResultFalse;
-    }
+    tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override;
     tresult PLUGIN_API attached(void* parent, FIDString type) override;
     tresult PLUGIN_API removed() override;
     tresult PLUGIN_API onWheel(float) override { return kResultFalse; }
     tresult PLUGIN_API onKeyDown(char16 c, int16 keyCode, int16 modifiers) override;
     tresult PLUGIN_API onKeyUp(char16 c, int16 keyCode, int16 modifiers) override;
-    tresult PLUGIN_API getSize(ViewRect* size) override {
-        if (!size) return kInvalidArgument;
-        *size = mRect;
-        return kResultOk;
-    }
+    tresult PLUGIN_API getSize(ViewRect* size) override;
     tresult PLUGIN_API onSize(ViewRect* newSize) override;
     tresult PLUGIN_API onFocus(TBool) override { return kResultFalse; }
-    tresult PLUGIN_API setFrame(IPlugFrame* frame) override {
-        if (mFrame) mFrame->release();
-        mFrame = frame;
-        if (mFrame) mFrame->addRef();
-        return kResultOk;
-    }
-    tresult PLUGIN_API canResize() override { return kResultTrue; }
-    tresult PLUGIN_API checkSizeConstraint(ViewRect* rect) override {
-        return rect ? kResultOk : kInvalidArgument;
-    }
+    tresult PLUGIN_API setFrame(IPlugFrame* frame) override;
+    tresult PLUGIN_API canResize() override;
+    tresult PLUGIN_API checkSizeConstraint(ViewRect* rect) override;
 
     void updateSize(int w, int h) {
         mRect.left = 0;
@@ -1036,8 +1083,14 @@ public:
 
     // ---- helper / IPC operations ----
     bool editOpen(void* parent);
+    bool editOpenDetached();
     void editClose();
     bool editGetRect(int& w, int& h);
+
+    // v1.3 stable mode: in-process control panel inside the host slot
+    void showDetachedEditor();
+    bool createPanel(HWND host);
+    void destroyPanel();
 
 private:
     enum class Mode { kNone, kInProcess, kHelper };
@@ -1110,6 +1163,7 @@ private:
     // view + monitor
     std::atomic<BridgePlugView*> mActiveView{nullptr};
     SRWLOCK mViewLock = SRWLOCK_INIT;
+    std::atomic<HWND> mPanelHwnd{nullptr};   // v1.3 stable-mode control panel
     HANDLE mMonitorThread = nullptr;
     HANDLE mMonitorStop = nullptr;
     std::atomic<bool> mTerminating{false};
@@ -1226,6 +1280,7 @@ BridgeComponent::~BridgeComponent() {
         if (mMode == Mode::kHelper) mHelper.stop();
         if (mMode == Mode::kInProcess) unloadInProcess();
     }
+    destroyPanel();
     destroyUiPumpWindow();
 }
 
@@ -1287,26 +1342,37 @@ void BridgeComponent::drainUiNotify() {
 static constexpr UINT kUiPumpMsg = WM_APP + 0x4A50;
 static constexpr UINT kUiDestroyMsg = WM_APP + 0x4A51;
 
+// v1.3: the pump window's GWLP_USERDATA points at this small context instead
+// of the BridgeComponent itself. The component clears ctx->comp (= nullptr) as
+// soon as teardown starts, so a kUiPumpMsg still queued on the host UI thread
+// can never call into a freed component (the v1.2.x "Cubase dies right after
+// an instrument swap" use-after-free).
+struct UiPumpState {
+    std::atomic<BridgeComponent*> comp{nullptr};
+};
+
 LRESULT CALLBACK BridgeComponent::uiPumpWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* comp = reinterpret_cast<BridgeComponent*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    auto* st = reinterpret_cast<UiPumpState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
-        case kUiPumpMsg:
-            if (comp) {
-                comp->mUiPumpPosted.store(false, std::memory_order_release);
-                comp->pumpUiWork();
+        case kUiPumpMsg: {
+            if (st) {
+                BridgeComponent* comp = st->comp.load(std::memory_order_acquire);
+                if (comp) {
+                    comp->mUiPumpPosted.store(false, std::memory_order_release);
+                    comp->pumpUiWork();
+                }
             }
             return 0;
-        case kUiDestroyMsg:
+        }
+        case kUiDestroyMsg: {
+            MSG m;
+            while (PeekMessageW(&m, hwnd, kUiPumpMsg, kUiPumpMsg, PM_REMOVE)) {
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
+            delete st;
             return 0;
-        case WM_NCDESTROY:
-            if (comp) {
-                HWND expected = hwnd;
-                comp->mUiHwnd.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-                comp->mUiThreadId = 0;
-            }
-            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         default:
             return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -1315,11 +1381,13 @@ LRESULT CALLBACK BridgeComponent::uiPumpWndProc(HWND hwnd, UINT msg, WPARAM wp, 
 void BridgeComponent::ensureUiPumpWindow() {
     if (mUiHwnd.load(std::memory_order_acquire)) return;
     static std::once_flag classOnce;
+    static HMODULE selfModule = nullptr;
     std::call_once(classOnce, [] {
         HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(&BridgeComponent::uiPumpWndProc), &self);
+        selfModule = self;
         WNDCLASSW wc{};
         wc.lpfnWndProc = &BridgeComponent::uiPumpWndProc;
         wc.hInstance = self;
@@ -1327,9 +1395,11 @@ void BridgeComponent::ensureUiPumpWindow() {
         RegisterClassW(&wc);  // ok if already registered by another instance
     });
     HWND h = CreateWindowExW(0, L"JasonParkBridgeUiPump", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
-                             nullptr, nullptr);
+                             selfModule, nullptr);
     if (h) {
-        SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        auto* st = new UiPumpState();
+        st->comp.store(this, std::memory_order_release);
+        SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
         mUiThreadId = GetCurrentThreadId();
         mUiHwnd.store(h, std::memory_order_release);
         JPB_LOG("wrapper", "ui pump window created (tid=%lu)",
@@ -1345,10 +1415,23 @@ void BridgeComponent::destroyUiPumpWindow() {
     if (!h) return;
     const DWORD uiTid = mUiThreadId;
     mUiThreadId = 0;
+    auto* st = reinterpret_cast<UiPumpState*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    // Detach the component first: any pump message dispatched from now on is a no-op.
+    if (st) st->comp.store(nullptr, std::memory_order_release);
     if (GetCurrentThreadId() == uiTid) {
+        MSG m;
+        while (PeekMessageW(&m, h, kUiPumpMsg, kUiPumpMsg, PM_REMOVE)) {
+        }
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         DestroyWindow(h);
-    } else {
+        delete st;
+        return;
+    }
+    DWORD_PTR res = 0;
+    if (SendMessageTimeoutW(h, kUiDestroyMsg, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 2000, &res) == 0) {
+        // Host UI thread is busy: let it destroy the window later. The context
+        // (GWLP_USERDATA) survives until kUiDestroyMsg is delivered, and comp
+        // is already nullptr so nothing touches the component again.
         PostMessageW(h, kUiDestroyMsg, 0, 0);
     }
 }
@@ -1377,6 +1460,9 @@ void BridgeComponent::applyPendingResize() {
     const int32_t w = mPendingResizeW.load(std::memory_order_acquire);
     const int32_t h = mPendingResizeH.load(std::memory_order_acquire);
     if (w <= 0 || h <= 0) return;
+    // v1.3 stable mode: the floating editor resizes itself inside the helper
+    // (gui.resizeSeq); the host slot shows the fixed-size control panel.
+    if (isStableDetachedUi()) return;
     BridgePlugView* v = nullptr;
     AcquireSRWLockShared(&mViewLock);
     v = mActiveView.load(std::memory_order_acquire);
@@ -2163,6 +2249,7 @@ tresult PLUGIN_API BridgeComponent::terminate() {
         CloseHandle(mMonitorStop);
         mMonitorStop = nullptr;
     }
+    destroyPanel();
     destroyUiPumpWindow();
     AcquireSRWLockExclusive(&mViewLock);
     mActiveView.store(nullptr, std::memory_order_release);
@@ -2581,6 +2668,21 @@ bool BridgeComponent::editOpen(void* parent) {
     return false;
 }
 
+// v1.3 stable mode: ask the helper to open the plug-in editor in its OWN
+// top-level floating window (parent == nullptr). Nothing is embedded into the
+// host window, so there is no cross-process SetParent at all.
+bool BridgeComponent::editOpenDetached() {
+    if (mMode != Mode::kHelper || !mHelper.shm) return false;
+    int64_t r = 0;
+    int32_t r32 = 0;
+    std::string reply;
+    const bool called = mHelper.call(CallKind::kEditOpen, 0, 0 /*parent=nullptr -> detached*/, 0.0f,
+                                     nullptr, 0, nullptr, r, r32, &reply, nullptr);
+    JPB_LOG("wrapper", "editOpen(detached): called=%d result=%lld reply=%s", called ? 1 : 0,
+            static_cast<long long>(r), reply.c_str());
+    return called && r != 0;
+}
+
 void BridgeComponent::editClose() {
     if (mMode == Mode::kHelper) {
         int64_t r = 0;
@@ -2669,9 +2771,245 @@ static void ensureHostClipsChildren(HWND h) {
             static_cast<unsigned long long>(static_cast<ULONG_PTR>(newSt)));
 }
 
+// ---------------------------------------------------------------------------
+//  v1.3 stable mode: in-process control panel shown in the host's plug-in slot
+//
+//  The 32-bit editor now floats in a helper-owned window (jBridge style). The
+//  host slot gets this tiny panel, created in the host's own process/thread
+//  (a same-process child window: no cross-process SetParent, no DPI mismatch,
+//  no black frames). Its button asks the helper to show/foreground the
+//  floating editor again (closing that window only hides it).
+// ---------------------------------------------------------------------------
+static constexpr int kDetachedPanelWidth = 440;
+static constexpr int kDetachedPanelHeight = 124;
+static constexpr UINT kPanelBtnId = 1;
+static constexpr UINT kPanelShutdownMsg = WM_APP + 0x4A60;
+
+struct PanelCtx {
+    std::atomic<BridgeComponent*> comp{nullptr};
+    HINSTANCE hinst = nullptr;
+    std::wstring title;
+    std::wstring subtitle;
+    HFONT fontTitle = nullptr;
+    HFONT fontBody = nullptr;
+    HBRUSH bgBrush = nullptr;
+    HWND button = nullptr;
+};
+
+static LRESULT CALLBACK panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* ctx = reinterpret_cast<PanelCtx*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCREATE: {
+            const CREATESTRUCTW* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                              reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return TRUE;
+        }
+        case WM_CREATE: {
+            if (ctx) {
+                HDC dc = GetDC(hwnd);
+                const int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96;
+                if (dc) ReleaseDC(hwnd, dc);
+                ctx->fontTitle = CreateFontW(
+                    -MulDiv(15, dpi, 96), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+                ctx->fontBody = CreateFontW(
+                    -MulDiv(12, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+                ctx->bgBrush = CreateSolidBrush(RGB(22, 24, 29));
+                ctx->button = CreateWindowExW(
+                    0, L"BUTTON", L"\uC5D0\uB514\uD130 \uCC3D \uC5F4\uAE30 / \uD45C\uC2DC",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 200, 32, hwnd,
+                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPanelBtnId)), ctx->hinst, nullptr);
+                if (ctx->button && ctx->fontBody) {
+                    SendMessageW(ctx->button, WM_SETFONT,
+                                 reinterpret_cast<WPARAM>(ctx->fontBody), TRUE);
+                }
+            }
+            return 0;
+        }
+        case WM_SIZE: {
+            if (ctx && ctx->button) {
+                const int cw = LOWORD(lp);
+                const int ch = HIWORD(lp);
+                const int bw = std::min(260, std::max(120, cw - 48));
+                const int bh = 34;
+                MoveWindow(ctx->button, (cw - bw) / 2, ch - bh - 14, bw, bh, TRUE);
+            }
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (LOWORD(wp) == kPanelBtnId && HIWORD(wp) == BN_CLICKED && ctx) {
+                BridgeComponent* comp = ctx->comp.load(std::memory_order_acquire);
+                if (comp) comp->showDetachedEditor();
+            }
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK: {
+            if (ctx) {
+                BridgeComponent* comp = ctx->comp.load(std::memory_order_acquire);
+                if (comp) comp->showDetachedEditor();
+            }
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            if (dc && ctx) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                FillRect(dc, &rc, ctx->bgBrush ? ctx->bgBrush
+                                               : static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+                SetBkMode(dc, TRANSPARENT);
+                RECT tr = rc;
+                tr.left += 20;
+                tr.right -= 20;
+                tr.top += 14;
+                tr.bottom = tr.top + 26;
+                if (ctx->fontTitle) {
+                    HGDIOBJ old = SelectObject(dc, ctx->fontTitle);
+                    SetTextColor(dc, RGB(247, 229, 184));
+                    DrawTextW(dc, ctx->title.c_str(), -1, &tr,
+                              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    SelectObject(dc, old);
+                }
+                RECT br = rc;
+                br.left += 20;
+                br.right -= 20;
+                br.top += 42;
+                br.bottom = br.top + 40;
+                if (ctx->fontBody) {
+                    HGDIOBJ old = SelectObject(dc, ctx->fontBody);
+                    SetTextColor(dc, RGB(176, 190, 205));
+                    DrawTextW(dc, ctx->subtitle.c_str(), -1, &br, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                    SelectObject(dc, old);
+                }
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case kPanelShutdownMsg: {
+            if (ctx) ctx->comp.store(nullptr, std::memory_order_release);
+            DestroyWindow(hwnd);  // WM_NCDESTROY frees the context
+            return 0;
+        }
+        case WM_NCDESTROY: {
+            if (ctx) {
+                if (ctx->fontTitle) DeleteObject(ctx->fontTitle);
+                if (ctx->fontBody) DeleteObject(ctx->fontBody);
+                if (ctx->bgBrush) DeleteObject(ctx->bgBrush);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                delete ctx;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+bool BridgeComponent::createPanel(HWND host) {
+    destroyPanel();
+    static std::once_flag panelClassOnce;
+    static HMODULE panelModule = nullptr;
+    std::call_once(panelClassOnce, [] {
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&panelWndProc), &self);
+        panelModule = self;
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = &panelWndProc;
+        wc.hInstance = self;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = nullptr;
+        wc.lpszClassName = L"JasonParkBridgePanel";
+        RegisterClassExW(&wc);
+    });
+    if (!host || !IsWindow(host)) {
+        JPB_LOG("wrapper", "panel: host window invalid (%p)", host);
+        return false;
+    }
+    RECT cr{};
+    GetClientRect(host, &cr);
+    int w = static_cast<int>(cr.right - cr.left);
+    int h = static_cast<int>(cr.bottom - cr.top);
+    if (w <= 0 || h <= 0) {
+        w = kDetachedPanelWidth;
+        h = kDetachedPanelHeight;
+    }
+    auto* ctx = new PanelCtx();
+    ctx->comp.store(this, std::memory_order_release);
+    ctx->hinst = panelModule;
+    const std::string name = g_module.cfg.name.empty() ? std::string("Plug-in") : g_module.cfg.name;
+    ctx->title = utf8ToWide(name) + L"  \u00B7  JasonPark Bridge";
+    ctx->subtitle =
+        L"\uC548\uC815 \uBAA8\uB4DC (\uB3C5\uB9BD \uCC3D): \uC5D0\uB514\uD130\uB294 \uBCC4\uB3C4 \uCC3D\uC5D0\uC11C \uC5F4\uB9BD\uB2C8\uB2E4. "
+        L"\uCC3D\uC744 \uB2EB\uC544\uB3C4 \uD50C\uB7EC\uADF8\uC778\uC740 \uACC4\uC18D \uB3D9\uC791\uD558\uBA70, "
+        L"\uC544\uB798 \uBC84\uD2BC\uC73C\uB85C \uB2E4\uC2DC \uD45C\uC2DC\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.";
+    HWND p = CreateWindowExW(0, L"JasonParkBridgePanel", L"",
+                             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, w, h,
+                             host, nullptr, panelModule, ctx);
+    if (!p) {
+        JPB_LOG("wrapper", "panel: CreateWindowEx failed err=%lu",
+                static_cast<unsigned long>(GetLastError()));
+        delete ctx;
+        return false;
+    }
+    mPanelHwnd.store(p, std::memory_order_release);
+    JPB_LOG("wrapper", "panel: created hwnd=%p in host=%p size=%dx%d", p, host, w, h);
+    return true;
+}
+
+void BridgeComponent::destroyPanel() {
+    HWND p = mPanelHwnd.exchange(nullptr, std::memory_order_acq_rel);
+    if (!p) return;
+    if (!IsWindow(p)) return;  // host already destroyed it (WM_NCDESTROY freed the context)
+    auto* ctx = reinterpret_cast<PanelCtx*>(GetWindowLongPtrW(p, GWLP_USERDATA));
+    if (ctx) ctx->comp.store(nullptr, std::memory_order_release);
+    DWORD pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(p, &pid);
+    if (tid == GetCurrentThreadId()) {
+        DestroyWindow(p);
+        JPB_LOG("wrapper", "panel: destroyed hwnd=%p", p);
+    } else if (!PostMessageW(p, kPanelShutdownMsg, 0, 0)) {
+        JPB_LOG("wrapper", "panel: PostMessage(shutdown) failed err=%lu",
+                static_cast<unsigned long>(GetLastError()));
+    }
+}
+
+void BridgeComponent::showDetachedEditor() {
+    if (!mReady || mFaulted || mMode != Mode::kHelper || !mHelper.shm) {
+        JPB_LOG("wrapper", "panel: show editor requested but bridge not ready (mode=%s ready=%d faulted=%d)",
+                mMode == Mode::kHelper ? "helper" : "other", mReady ? 1 : 0, mFaulted ? 1 : 0);
+        return;
+    }
+    // We are on the host UI thread (button click): let the helper process take
+    // the foreground so its SetForegroundWindow() actually raises the editor.
+    const uint32_t helperPid = load32(mHelper.shm->header.helperPid, std::memory_order_acquire);
+    if (helperPid != 0) AllowSetForegroundWindow(helperPid);
+    int64_t r = 0;
+    int32_t r32 = 0;
+    std::string reply;
+    const bool called = mHelper.call(CallKind::kEditShow, 0, 0, 0.0f, nullptr, 0, nullptr, r, r32,
+                                     &reply, nullptr);
+    JPB_LOG("wrapper", "panel: show editor -> helper called=%d result=%lld reply=%s", called ? 1 : 0,
+            static_cast<long long>(r), reply.c_str());
+}
+
 void BridgeComponent::viewResized(int w, int h) {
     if (w <= 0 || h <= 0) return;
     if (mMode != Mode::kHelper || !mHelper.shm) return;
+    // v1.3 stable mode: the host slot shows the fixed-size control panel, the
+    // editor window keeps its own size - never resize the plug-in editor to
+    // the panel's size.
+    if (isStableDetachedUi()) return;
     if ((load32(mHelper.shm->gui.flags, std::memory_order_acquire) & kGuiEditorOpen) == 0) return;
     int64_t r = 0;
     int32_t r32 = 0;
@@ -2691,10 +3029,39 @@ bool BridgeComponent::viewAttached(BridgePlugView* view, void* hwnd) {
                 mReady ? 1 : 0, mFaulted ? 1 : 0);
         return false;
     }
+    HWND host = reinterpret_cast<HWND>(hwnd);
+
+    // ---- v1.3 stable mode: detached floating editor + in-process panel -----
+    if (isStableDetachedUi()) {
+        logHostWindow("attached(detached): host", host);
+        if (!editOpenDetached()) {
+            JPB_LOG("wrapper", "attached(detached): editor open failed");
+            return false;
+        }
+        view->updateSize(kDetachedPanelWidth, kDetachedPanelHeight);
+        if (!createPanel(host)) {
+            JPB_LOG("wrapper", "attached(detached): panel creation failed (editor window still open)");
+        }
+        AcquireSRWLockExclusive(&mViewLock);
+        mActiveView.store(view, std::memory_order_release);
+        ReleaseSRWLockExclusive(&mViewLock);
+        if (view->frame()) {
+            ViewRect r{0, 0, kDetachedPanelWidth, kDetachedPanelHeight};
+            view->frame()->resizeView(view, &r);
+        }
+        if (host && IsWindow(host)) {
+            RedrawWindow(host, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+        JPB_LOG("wrapper", "attached(detached): panel=%p %dx%d stable mode (no cross-process SetParent)",
+                static_cast<void*>(mPanelHwnd.load(std::memory_order_acquire)), kDetachedPanelWidth,
+                kDetachedPanelHeight);
+        return true;
+    }
+
+    // ---- embedded mode (v1.2.2 behaviour) ----------------------------------
     int w = 0, h = 0;
     editGetRect(w, h);
     view->updateSize(w, h);
-    HWND host = reinterpret_cast<HWND>(hwnd);
     if (mMode == Mode::kHelper) {
         logHostWindow("attached: host before", host);
         ensureHostClipsChildren(host);
@@ -2734,24 +3101,94 @@ void BridgeComponent::viewRemoved(BridgePlugView* view) {
     if (prev == view) mActiveView.store(nullptr, std::memory_order_release);
     ReleaseSRWLockExclusive(&mViewLock);
     JPB_LOG("wrapper", "removed: wasActive=%d", prev == view ? 1 : 0);
+    if (isStableDetachedUi()) {
+        // Stable mode: only the host-side panel goes away. The floating editor
+        // window is independent of the host plug-in window (jBridge style).
+        destroyPanel();
+        JPB_LOG("wrapper", "removed(detached): panel destroyed, floating editor kept");
+        return;
+    }
     if (prev == view) editClose();
 }
 
 // BridgePlugView methods needing BridgeComponent
+tresult PLUGIN_API BridgePlugView::queryInterface(const TUID iid, void** obj) {
+    if (!obj) return kInvalidArgument;
+    if (FUnknownPrivate::iidEqual(iid, FUnknown::iid) || FUnknownPrivate::iidEqual(iid, IPlugView::iid)) {
+        addRef();
+        *obj = static_cast<IPlugView*>(this);
+        return kResultOk;
+    }
+    *obj = nullptr;
+    JPB_LOG("wrapper", "IPlugView::queryInterface -> kNoInterface (non IPlugView/FUnknown iid)");
+    return kNoInterface;
+}
+
+tresult PLUGIN_API BridgePlugView::isPlatformTypeSupported(FIDString type) {
+    const tresult r =
+        (type && std::strcmp(type, kPlatformTypeHWND) == 0) ? kResultTrue : kResultFalse;
+    JPB_LOG("wrapper", "IPlugView::isPlatformTypeSupported(type=\"%s\") -> %s (0x%X)",
+            type ? type : "(null)", r == kResultTrue ? "kResultTrue" : "kResultFalse",
+            static_cast<unsigned>(r));
+    return r;
+}
+
+tresult PLUGIN_API BridgePlugView::getSize(ViewRect* size) {
+    if (!size) return kInvalidArgument;
+    *size = mRect;
+    JPB_LOG("wrapper", "IPlugView::getSize -> %dx%d", mRect.right - mRect.left,
+            mRect.bottom - mRect.top);
+    return kResultOk;
+}
+
+tresult PLUGIN_API BridgePlugView::setFrame(IPlugFrame* frame) {
+    if (mFrame) mFrame->release();
+    mFrame = frame;
+    if (mFrame) mFrame->addRef();
+    JPB_LOG("wrapper", "IPlugView::setFrame frame=%p", static_cast<void*>(frame));
+    return kResultOk;
+}
+
+tresult PLUGIN_API BridgePlugView::canResize() {
+    JPB_LOG("wrapper", "IPlugView::canResize -> kResultFalse (fixed-size view)");
+    return kResultFalse;
+}
+
+tresult PLUGIN_API BridgePlugView::checkSizeConstraint(ViewRect* rect) {
+    JPB_LOG("wrapper", "IPlugView::checkSizeConstraint rect=%p", static_cast<void*>(rect));
+    return rect ? kResultOk : kInvalidArgument;
+}
+
 tresult PLUGIN_API BridgePlugView::attached(void* parent, FIDString type) {
+    JPB_LOG("wrapper", "IPlugView::attached ENTER parent=%p type=\"%s\"", parent,
+            type ? type : "(null)");
     if (!mComp) return kResultFalse;
-    if (!isPlatformTypeSupported(type)) return kResultFalse;
+    // NOTE: VST3 tresult semantics are inverted from C booleans:
+    //   kResultTrue == kResultOk == 0, kResultFalse == 1.
+    // `if (!isPlatformTypeSupported(type))` treated the SUPPORTED "HWND"
+    // result (0) as failure and made attached() return kResultFalse for every
+    // host call -> Cubase 13 never created the editor (black slot, no
+    // attached: log in v1.2.x). Compare with kResultTrue explicitly.
+    if (isPlatformTypeSupported(type) != kResultTrue) {
+        JPB_LOG("wrapper", "IPlugView::attached: unsupported platform type -> kResultFalse");
+        return kResultFalse;
+    }
     mComp->onUiThreadCall();
     if (mAttached) {
         mComp->viewRemoved(this);
         mAttached = false;
     }
-    if (!mComp->viewAttached(this, parent)) return kResultFalse;
+    if (!mComp->viewAttached(this, parent)) {
+        JPB_LOG("wrapper", "IPlugView::attached: viewAttached failed -> kResultFalse");
+        return kResultFalse;
+    }
     mAttached = true;
+    JPB_LOG("wrapper", "IPlugView::attached: OK (view attached)");
     return kResultOk;
 }
 
 tresult PLUGIN_API BridgePlugView::removed() {
+    JPB_LOG("wrapper", "IPlugView::removed ENTER attached=%d", mAttached ? 1 : 0);
     if (mComp) {
         mComp->onUiThreadCall();
         if (mAttached) {
@@ -2772,6 +3209,7 @@ tresult PLUGIN_API BridgePlugView::onSize(ViewRect* newSize) {
     mRect = *newSize;
     const int w = static_cast<int>(newSize->right - newSize->left);
     const int h = static_cast<int>(newSize->bottom - newSize->top);
+    JPB_LOG("wrapper", "IPlugView::onSize %dx%d", w, h);
     if (mComp && w > 0 && h > 0) mComp->viewResized(w, h);
     return kResultOk;
 }
@@ -2896,6 +3334,14 @@ IPlugView* PLUGIN_API BridgeComponent::createView(FIDString name) {
         return nullptr;
     }
     BridgePlugView* view = new BridgePlugView(this);
+    if (isStableDetachedUi()) {
+        // v1.3 stable mode: the host slot shows our small control panel; the
+        // real editor opens in a helper-owned floating window on attached().
+        view->updateSize(kDetachedPanelWidth, kDetachedPanelHeight);
+        JPB_LOG("wrapper", "createView: stable-mode panel %dx%d view=%p (refcount=1)",
+                kDetachedPanelWidth, kDetachedPanelHeight, static_cast<void*>(view));
+        return view;
+    }
     int w = 0, h = 0;
     if (editGetRect(w, h) && w > 0 && h > 0) view->updateSize(w, h);
     JPB_LOG("wrapper", "createView: editor %dx%d view=%p (refcount=1)", w, h,

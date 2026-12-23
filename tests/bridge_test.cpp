@@ -110,6 +110,14 @@ static void testProtocolAbi() {
     CHECK_EQ(static_cast<uint32_t>(CallKind::kEditResize) ==
                  static_cast<uint32_t>(CallKind::kEditIdle),
              false);
+    // v1.3: stable-mode detached editor RPCs (appended to CallKind, layout unchanged)
+    CHECK_EQ(static_cast<uint32_t>(CallKind::kEditShow), std::uint32_t{43});
+    CHECK_EQ(static_cast<uint32_t>(CallKind::kEditHide), std::uint32_t{44});
+    CHECK_EQ(kGuiDetached, std::uint32_t{1u << 3});
+    CHECK_EQ(kGuiWindowVisible, std::uint32_t{1u << 4});
+    CHECK_EQ(kResumeTimeoutMs, std::uint32_t{20000});
+    CHECK_EQ(kCtrlDrainTimeoutMs, std::uint32_t{25000});
+    CHECK(kResumeTimeoutMs > kDefaultCtrlTimeoutMs);
     // sanity: these are the same values the x86/x64 static_asserts demand
     static_assert(sizeof(SharedState) == 877824, "SharedState size");
     static_assert(offsetof(SharedState, audioBufs) == 91264, "audioBufs offset");
@@ -195,6 +203,7 @@ static bool configsEqual(const BridgeConfig& a, const BridgeConfig& b) {
            a.vendor == b.vendor && a.uid == b.uid && a.category == b.category &&
            a.inputs == b.inputs && a.outputs == b.outputs &&
            a.doublePrecision == b.doublePrecision && a.sandboxX64 == b.sandboxX64 &&
+           a.editorMode == b.editorMode &&
            a.version == b.version && a.product == b.product &&
            a.vst2UniqueId == b.vst2UniqueId && a.numParams == b.numParams &&
            a.numPrograms == b.numPrograms && a.vst2Flags == b.vst2Flags &&
@@ -219,6 +228,7 @@ static void testBridgeIni() {
     cfg.outputs = 2;
     cfg.doublePrecision = true;
     cfg.sandboxX64 = false;
+    cfg.editorMode = "embedded";
     cfg.version = "1.2.3";
     cfg.product = "Vintage EQ Product";
     cfg.vst2UniqueId = 0x45675551;
@@ -241,6 +251,7 @@ static void testBridgeIni() {
     CHECK(ini.find("dll_path = \"") != std::string::npos);
     CHECK(ini.find("[plugin]") != std::string::npos);
     CHECK(ini.find("[metadata]") != std::string::npos);
+    CHECK(ini.find("editor_mode = \"embedded\"") != std::string::npos);
 
     BridgeConfig back;
     std::string err;
@@ -310,6 +321,30 @@ static void testBridgeIni() {
     CHECK(!isValidUidHex("0123"));
     CHECK_EQ(normalizeArch("Win64"), std::string("x64"));
     CHECK_EQ(normalizeArch("i386"), std::string("x86"));
+
+    // v1.3: editor_mode (default = detached stable mode)
+    BridgeConfig defCfg;
+    CHECK_EQ(defCfg.editorMode, std::string("detached"));
+    CHECK(isDetachedEditorMode(defCfg));
+    BridgeConfig legacy;
+    CHECK(parseBridgeIni("[plugin]\nname = \"Old\"\narch = x86\n", legacy, &err));
+    CHECK_EQ(legacy.editorMode, std::string("detached"));  // missing key -> stable default
+    CHECK(isDetachedEditorMode(legacy));
+    CHECK_EQ(normalizeEditorMode("embedded"), std::string("embedded"));
+    CHECK_EQ(normalizeEditorMode("EMBED"), std::string("embedded"));
+    CHECK_EQ(normalizeEditorMode("attached"), std::string("embedded"));
+    CHECK_EQ(normalizeEditorMode("detached"), std::string("detached"));
+    CHECK_EQ(normalizeEditorMode("floating"), std::string("detached"));
+    CHECK_EQ(normalizeEditorMode(""), std::string("detached"));
+    BridgeConfig emb;
+    CHECK(parseBridgeIni("editor_mode = embedded\n", emb, &err));
+    CHECK_EQ(emb.editorMode, std::string("embedded"));
+    CHECK(!isDetachedEditorMode(emb));
+    CHECK(parseBridgeIni("editor_mode = \"Embedded\"\n", emb, &err));
+    CHECK_EQ(emb.editorMode, std::string("embedded"));
+    BridgeConfig junk;
+    CHECK(parseBridgeIni("editor_mode = sideways\n", junk, &err));
+    CHECK_EQ(junk.editorMode, std::string("detached"));
 }
 
 // ---------------------------------------------------------------------------

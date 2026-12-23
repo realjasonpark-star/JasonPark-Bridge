@@ -126,7 +126,9 @@ enum class CallKind : uint32_t {
     kSetProgramNameByPtr = 39,
     kEditKeyDown = 40,   // index = char16, value = virtual key, opt = modifiers
     kEditKeyUp = 41,
-    kEditResize = 42     // index = width, value = height (IPlugView::onSize)
+    kEditResize = 42,    // index = width, value = height (IPlugView::onSize)
+    kEditShow = 43,      // v1.3: stable mode - open (if needed) and bring the detached editor window to front
+    kEditHide = 44       // v1.3: stable mode - hide the detached editor window (editor stays open)
 };
 
 enum CallState : uint32_t {
@@ -154,7 +156,9 @@ enum AudioStatus : uint32_t {
 enum GuiFlags : uint32_t {
     kGuiEditorOpen   = 1u << 0,
     kGuiRectValid    = 1u << 1,
-    kGuiClosePending = 1u << 2
+    kGuiClosePending = 1u << 2,
+    kGuiDetached     = 1u << 3,   // v1.3: editor lives in a helper-owned top-level window
+    kGuiWindowVisible = 1u << 4   // v1.3: detached window is currently shown
 };
 
 enum ChunkDirection : uint32_t {
@@ -811,5 +815,16 @@ inline constexpr uint32_t kDefaultRtTimeoutMs   = 250;
 inline constexpr uint32_t kDefaultCtrlTimeoutMs = 5000;
 inline constexpr uint32_t kInitTimeoutMs        = 15000;
 inline constexpr uint32_t kProbeTimeoutMs       = 5000;
+
+// v1.3: a plug-in's effMainsChanged(1) / effStartProcess (resume) is allowed to
+// take much longer than a normal control RPC. SynthEdit-based plug-ins such as
+// Memorymoon block for ~5 s inside resume while the wrapper's generic 5 s
+// control timeout would expire and (before v1.3) permanently fault the bridge.
+// Resume therefore gets its own, generous deadline and a timeout no longer
+// bricks the control channel.
+inline constexpr uint32_t kResumeTimeoutMs     = 20000;
+// How long the host waits for an in-flight (previously timed-out) control call
+// to finish before reusing the shared call channel for the next request.
+inline constexpr uint32_t kCtrlDrainTimeoutMs  = 25000;
 
 }  // namespace jpb

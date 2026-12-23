@@ -80,6 +80,12 @@ inline constexpr int kSelAllX = 950;
 inline constexpr int kSelAllY = 267;
 inline constexpr int kSelNoneX = 1048;
 inline constexpr int kSelNoneY = 267;
+// v1.3: editor window mode checkbox (default = detached / stable mode)
+inline constexpr int kEmbedBoxX = 812;
+inline constexpr int kEmbedBoxY = 268;
+inline constexpr int kEmbedBoxS = 18;
+inline constexpr int kEmbedLabelX = 836;
+inline constexpr int kEmbedLabelY = 266;
 
 // ---- table ----------------------------------------------------------------
 inline constexpr int kTableX = 32;

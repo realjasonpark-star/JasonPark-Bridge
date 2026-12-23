@@ -217,6 +217,7 @@ struct AppState {
 
     bool recursive = true;
     bool sandboxX64 = false;
+    bool embedEditor = false;   // v1.3: unchecked = detached floating editor (stable mode)
     bool scanning = false;
     std::atomic<bool> scanCancel{false};
     std::thread scanThread;
@@ -249,7 +250,8 @@ enum ControlId {
     kCtlRowCheck,     // + row index passed via pressedRow
     kCtlLogClear,
     kCtlOpenOut,
-    kCtlBuild
+    kCtlBuild,
+    kCtlEmbedEditor
 };
 static int g_pressedRow = -1;
 
@@ -504,6 +506,11 @@ static void paintUi(HDC dc) {
 
     // 5) stats bar
     fillRounded(dc, kStatsX, kStatsY, kStatsW, kStatsH, 6, col(kColPanel), col(kColBorderSoft));
+    // v1.3: editor window mode (unchecked = detached floating window, stable mode)
+    paintCheckbox(dc, kEmbedBoxX, kEmbedBoxY, kEmbedBoxS, a.embedEditor,
+                  a.hoverControl == kCtlEmbedEditor);
+    drawTextA(dc, a.fontSmall, col(kColTextMuted), kEmbedLabelX, kEmbedLabelY, 110, 22,
+              "에디터 임베드");
     {
         int total = static_cast<int>(a.entries.size());
         int c32 = 0, c64 = 0;
@@ -1152,6 +1159,7 @@ static void buildSelected() {
         cfg.outputs = std::clamp(e.numOutputs, 0, 8);
         cfg.doublePrecision = e.canDouble;
         cfg.sandboxX64 = a.sandboxX64 && e.arch == "x64";
+        cfg.editorMode = a.embedEditor ? "embedded" : "detached";
         cfg.version = versionStringFromInt(e.version);
         cfg.product = e.product;
         cfg.vst2UniqueId = e.uniqueID;
@@ -1227,6 +1235,7 @@ static HitResult hitTest(int x, int y) {
     if (inside(x, y, kScanBtnX, kScanBtnY, kScanBtnW, kScanBtnH)) { h.control = kCtlScan; return h; }
     if (inside(x, y, kOpenFolderX, kOpenFolderY, kOpenFolderW, kOpenFolderH)) { h.control = kCtlOpenFolder; return h; }
     if (inside(x, y, kSandboxBoxX - 4, kSandboxBoxY - 6, 150, 30)) { h.control = kCtlSandbox; return h; }
+    if (inside(x, y, kEmbedBoxX - 4, kEmbedBoxY - 4, 136, 28)) { h.control = kCtlEmbedEditor; return h; }
     if (inside(x, y, kSelAllX, kSelAllY, 84, 22)) { h.control = kCtlSelAll; return h; }
     if (inside(x, y, kSelNoneX, kSelNoneY, 84, 22)) { h.control = kCtlSelNone; return h; }
     if (inside(x, y, kColCheckX, kTableHeaderY + 7, kColCheckS, kColCheckS)) { h.control = kCtlTableHeaderCheck; return h; }
@@ -1298,6 +1307,9 @@ static void onMouseUp(int x, int y) {
             break;
         case kCtlSandbox:
             a.sandboxX64 = !a.sandboxX64;
+            break;
+        case kCtlEmbedEditor:
+            a.embedEditor = !a.embedEditor;
             break;
         case kCtlScan:
             startScan();

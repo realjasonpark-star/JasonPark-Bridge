@@ -178,6 +178,19 @@ bool isValidUidHex(std::string_view uid) {
     return true;
 }
 
+std::string normalizeEditorMode(std::string_view mode) {
+    std::string v = lowerAscii(trimView(mode));
+    if (v == "embedded" || v == "embed" || v == "attached" || v == "inprocess" ||
+        v == "in-process")
+        return "embedded";
+    // Anything else (including empty) falls back to the stable default.
+    return "detached";
+}
+
+bool isDetachedEditorMode(const BridgeConfig& cfg) {
+    return normalizeEditorMode(cfg.editorMode) == "detached";
+}
+
 bool parseBridgeIni(std::string_view text, BridgeConfig& out, std::string* error) {
     BridgeConfig cfg;
     // Strip UTF-8 BOM
@@ -258,6 +271,7 @@ bool parseBridgeIni(std::string_view text, BridgeConfig& out, std::string* error
         else if (key == "outputs") { if (!parseIntField(cfg.outputs)) return false; }
         else if (key == "double_precision") { if (!parseBoolField(cfg.doublePrecision)) return false; }
         else if (key == "sandbox_x64") { if (!parseBoolField(cfg.sandboxX64)) return false; }
+        else if (key == "editor_mode") cfg.editorMode = normalizeEditorMode(value);
         else if (key == "version") cfg.version = value;
         else if (key == "product") cfg.product = value;
         else if (key == "vst2_unique_id") { if (!parseIntField(cfg.vst2UniqueId)) return false; }
@@ -290,6 +304,7 @@ bool parseBridgeIni(std::string_view text, BridgeConfig& out, std::string* error
     if (cfg.outputs < 0 || cfg.outputs > 8) return setError("outputs must be 0..8");
     if (cfg.rtTimeoutMs < 10 || cfg.rtTimeoutMs > 60000) cfg.rtTimeoutMs = 250;
     if (cfg.ctrlTimeoutMs < 100 || cfg.ctrlTimeoutMs > 120000) cfg.ctrlTimeoutMs = 5000;
+    cfg.editorMode = normalizeEditorMode(cfg.editorMode);
     if (cfg.category.empty()) cfg.category = cfg.isSynth ? "Instrument|Synth" : "Fx";
 
     out = cfg;
@@ -330,6 +345,7 @@ std::string serializeBridgeIni(const BridgeConfig& cfg) {
     num("outputs", cfg.outputs);
     bl("double_precision", cfg.doublePrecision);
     bl("sandbox_x64", cfg.sandboxX64);
+    str("editor_mode", normalizeEditorMode(cfg.editorMode));
     s += "\r\n[metadata]\r\n";
     str("version", cfg.version);
     str("product", cfg.product);

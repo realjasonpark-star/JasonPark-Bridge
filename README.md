@@ -1,4 +1,4 @@
-# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지 (v1.2.2)
+# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지 (v1.3.0)
 
 Windows 전용 VST2(2.4) 브릿지 유틸리티입니다. 32비트(x86) 또는 64비트(x64) VST2 `.dll`을
 **VST 3.8.0(64비트) 단일 파일 `.vst3`** 로 감싸서 최신 DAW(Cubase 13+ 등)에서 불러올 수 있게 합니다.
@@ -18,6 +18,10 @@ Windows 전용 VST2(2.4) 브릿지 유틸리티입니다. 32비트(x86) 또는 6
   `RCDATA("JPB_CONFIG")` 리소스에 임베드됩니다.
 - **정적 CRT(`/MT`)**: 4개 바이너리 모두 CRT를 정적 링크해 `VCRUNTIME140.dll`/`MSVCP140.dll` 누락으로
   DAW 스캐너의 `LoadLibrary`가 실패하는 문제를 없앴습니다.
+- **에디터 창(기본 = 독립 창/안정 모드, v1.3)**: 32비트(X86) 플러그인 에디터는 헬퍼 프로세스가 소유한
+  **독립 플로팅 창(jBridge 방식)** 으로 열립니다. DAW 창에는 같은 프로세스의 작은 제어 패널(에디터 열기 버튼)만 붙기 때문에
+  크로스프로세스 `SetParent`가 아예 없습니다. 창을 X로 닫아도 플러그인은 계속 동작하며 버튼으로 다시 표시할 수 있습니다.
+  `editor_mode = "embedded"`로 예전 임베딩 방식을 선택할 수 있습니다.
 - **진단 로그**: `%LOCALAPPDATA%\JasonParkBridge\bridge.log`에 스캔·설정·로딩 실패·SEH 크래시를 기록.
 - **스캔 안전성**: `initialize()`는 설정만 읽어 즉시 응답하고, 실제 VST2 DLL/헬퍼 로딩은
   `setupProcessing` / `setActive(true)` / 에디터 / 상태 복원 시점으로 지연합니다 (Cubase `vst3scanner` 대응).
@@ -66,6 +70,7 @@ inputs = 2
 outputs = 2
 double_precision = 0
 sandbox_x64 = 0
+editor_mode = "detached"
 
 [metadata]
 version = "1.0.0"
@@ -252,6 +257,49 @@ Cubase 13에서 32비트 `Sylenth1`/`Memorymoon`이 크래시 없이 로드되�
      (`EnumChildWindows`) 스타일·크기·가시성, 1초간 GUI 메시지 카운트(`WM_PAINT` 수신 여부)를 `bridge.log`에 기록합니다.
 - **프로토콜**: `CallKind::kEditResize = 42` 추가만 있고 `SharedState` 레이아웃(877,824바이트)은 동일합니다.
 - **중요**: 새 zip의 Builder로 `.vst3` 재생성 + 같은 폴더 `JasonParkBridgeHelper32.exe` 교체 후 Cubase에서 확인.
+
+## 6-D. v1.3.0 — 안정 모드(독립 창) + `attached` 미호출 / Memorymoon 타임아웃 / Sylenth1 다운 수정
+
+### 1) `attached()`가 전혀 호출되지 않던 원인 (v1.2.x 기존 버그)
+- VST3의 `tresult`는 **`kResultTrue == kResultOk == 0`, `kResultFalse == 1`** 입니다.
+  `BridgePlugView::attached()`가 `if (!isPlatformTypeSupported(type)) return kResultFalse;` 로 검사해서
+  **지원한다는 결과(0)를 실패로 오해**하고 `"HWND"` 요청마다 `kResultFalse`를 반환했습니다.
+  Cubase 13은 `attached()` 실패를 보면 에디터 부착을 포기합니다 → 호스트 창만 검고 `attached:` 로그 0줄.
+- 수정: `isPlatformTypeSupported(type) != kResultTrue` 로 명시 비교.
+- 진단: `IPlugView::isPlatformTypeSupported/attached/removed/getSize/setFrame/canResize/checkSizeConstraint/onSize/queryInterface`
+  입구를 조건 검사 전에 무조건 로그로 남깁니다.
+
+### 2) Memorymoon `effMainsChanged(1)` 5초 타임아웃
+- 로그 근거: 헬퍼가 `mainsChanged: value=1`을 찍은 직후 **플러그인 내부 dispatcher(`effMainsChanged`/`effStartProcess`)**
+  안에서 약 5.1초를 반환하지 않았고(타임아웃 100ms 후 첫 오디오 블록), 래퍼의 일반 컨트롤 5초 데드라인이 먼저
+  만료되어 `faulted=true` → 이후 모든 컨트롤 호출(`getState`/`setState`/`refreshParams`)이 **영구히 무력화**(상태가 0으로 저장됨).
+- 수정: ① `kMainsChanged`(resume) 전용 여유 타임아웃 `kResumeTimeoutMs = 20000`,
+  ② 타임아웃은 더 이상 `faulted`로 영구 사망하지 않음 — 늦게 도착한 응답은 다음 호출 전에 `waitChannelIdle()`로 안전하게 소거
+  (`kCtrlDrainTimeoutMs = 25000`), ③ 헬퍼 main 스레드에 메시지 펌프(`MsgWaitForMultipleObjectsEx`) + COM STA 초기화
+  (VST2 플러그인의 "호스트 main 스레드"가 실제 호스트처럼 동작), ④ `effMainsChanged`/`effStartProcess` 각각의 소요 ms와
+  250ms 이상 느린 컨트롤 호출을 로그로 기록.
+
+### 3) Sylenth1 로드 직후 Cubase 전체 다운
+- 원인: v1.2.x UI 펌프 메시지 전용 창(`JasonParkBridgeUiPump`)의 `GWLP_USERDATA`가 `BridgeComponent*` 였고,
+  모니터 스레드가 25ms마다 `WM_APP+0x4A50`을 큐에 넣습니다. 악기 교체로 인스턴스가 `terminate()`→해제된 직후
+  호스트 UI 스레드가 그 큐에 남은 펌프 메시지를 처리하면 **해제된 컴포넌트 메서드를 호출(UAF)** → Cubase UI 스레드 크래시
+  (직전 Memorymoon/Nexus를 연달아 로드·언로드한 뒤 Sylenth1을 올린 18:32:33 로그와 일치).
+- 수정: 펌프 창의 `GWLP_USERDATA`를 작은 `UiPumpState{atomic<BridgeComponent*> comp}`로 바꾸고,
+  `terminate()`/소멸 시 `comp=nullptr`로 즉시 무력화한 뒤 UI 스레드에 동기 `SendMessageTimeout(kUiDestroyMsg)`로
+  창을 파괴하고 대기 중인 펌프 메시지를 `PeekMessage`로 비웁니다. 늦게 배달되어도 절대 해제된 객체를 만지지 않습니다.
+
+### 4) v1.3.0 독립 창(안정 모드) 구조 — 기본값 `editor_mode = "detached"`
+- `BridgeConfig::editorMode` (`bridge.ini`/임베드 RCDATA `editor_mode`, 기본 `detached`). Builder에 "에디터 임베드" 체크박스(기본 꺼짐 = 독립 창).
+- 헬퍼 GUI 스레드: `kEditOpen`에서 부모 HWND가 없으면(NULL) **자기 프로세스 소유의 최상위 플로팅 창**(캡션/최소화/닫기,
+  `JasonParkBridgeEditorHost`, 제목 `"<플러그인명> · JasonParkBridge"`, 포그라운드 창 모니터 중앙)을 만들고 그 안에서 `effEditOpen`을 호출합니다.
+  `WM_CLOSE`는 `effEditClose` 없이 **숨김만** 합니다. 다시 표시: `CallKind::kEditShow = 43`(필요 시 열고 bring-to-front),
+  `CallKind::kEditHide = 44`. `audioMasterSizeWindow`는 헬퍼 GUI 스레드가 플로팅 창 클라이언트 크기로 직접 적용.
+- 래퍼: 같은 프로세스(호스트) 안의 자식 **제어 패널**(`JasonParkBridgePanel`, 440×124)을 슬롯에 만들고
+  "에디터 창 열기 / 표시" 버튼(더블클릭도 가능)으로 헬퍼에 `kEditShow`를 보냅니다(`AllowSetForegroundWindow(helperPid)` 포함).
+  `removed()`에서는 패널만 제거하고 플로팅 에디터는 유지, `terminate()`에서 패널 정리.
+  `editor_mode="embedded"`면 v1.2.2 임베딩 경로를 그대로 사용합니다. x64 인프로세스 플러그인은 항상 호스트 슬롯에 직접 표시.
+- 프로토콜: `CallKind::kEditShow=43`, `kEditHide=44`, `GuiFlags::kGuiDetached=1<<3`, `kGuiWindowVisible=1<<4` **추가만** 있고
+  `SharedState` 레이아웃(877,824바이트)과 `kProtocolVersion`은 그대로입니다.
 
 ## 7. 호환성 수정 요약 (v1.1)
 

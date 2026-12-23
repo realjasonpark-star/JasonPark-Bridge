@@ -21,6 +21,15 @@ struct BridgeConfig {
     int outputs = 2;
     bool doublePrecision = false;
     bool sandboxX64 = false;
+    // v1.3 editor window mode:
+    //   "detached" (default, STABLE MODE): the 32-bit helper opens the plug-in
+    //              editor in its own top-level floating window (jBridge style).
+    //              The host slot only carries a small in-process control panel
+    //              with an "Open / Show Plugin Editor" button. No cross-process
+    //              SetParent, so no black frames / DPI fights / host crashes.
+    //   "embedded" (v1.2.2 behaviour): the helper-owned container is attached
+    //              into the host window with SetParent.
+    std::string editorMode = "detached";
 
     // Optional metadata (written by the builder, used as fallback before the
     // helper reports live values and to build moduleinfo.json)
@@ -62,5 +71,8 @@ bool parseBoolValue(std::string_view text, bool& out);
 bool isValidArch(std::string_view arch);
 bool isValidUidHex(std::string_view uid);
 std::string normalizeArch(std::string_view arch);
+// v1.3: canonicalises editor_mode strings ("detached" / "embedded").
+std::string normalizeEditorMode(std::string_view mode);
+bool isDetachedEditorMode(const BridgeConfig& cfg);
 
 }  // namespace jpb

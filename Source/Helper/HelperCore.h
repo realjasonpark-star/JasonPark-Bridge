@@ -162,10 +162,13 @@ struct HelperContext {
     std::wstring dllPath;
     std::string dllDirAnsi;
 
-    std::atomic<int> guiCommand{0};  // 0 none, 1 open, 2 close, 3 idle, 4 quit, 5 resize
+    std::atomic<int> guiCommand{0};  // 0 none, 1 open, 2 close, 3 idle, 4 quit, 5 resize, 6 show, 7 hide
     HWND guiParentHwnd = nullptr;
     HWND guiContainer = nullptr;     // helper-owned editor host window (GUI thread only)
     HWND guiHostHwnd = nullptr;      // host HWND the container is embedded in
+    bool guiDetached = false;        // v1.3: container is a helper-owned top-level floating window
+    uint64_t lastGuiResizeSeq = 0;   // GUI thread: last applied audioMasterSizeWindow seq (detached)
+    std::string pluginName;          // display name (floating window title)
     int32_t guiResizeW = 0;          // kGuiCmdResize request (set before signalling)
     int32_t guiResizeH = 0;
     uint64_t guiMsgCount = 0;        // diagnostics (GUI thread only)
@@ -204,6 +207,8 @@ constexpr int kGuiCmdClose = 2;
 constexpr int kGuiCmdIdle = 3;
 constexpr int kGuiCmdQuit = 4;
 constexpr int kGuiCmdResize = 5;
+constexpr int kGuiCmdShow = 6;   // v1.3 detached: show + foreground the floating window
+constexpr int kGuiCmdHide = 7;   // v1.3 detached: hide the floating window (editor stays open)
 
 // ---------------------------------------------------------------------------
 //  audioMaster callback (helper side)
@@ -673,7 +678,7 @@ inline bool loadPlugin(HelperContext& ctx, std::string& err, bool& crash) {
     store32(s.header.status, status, std::memory_order_release);
 
     // Keep name/vendor in call.text as fallback informational payload
-    (void)nameBuf;
+    ctx.pluginName = ansiToUtf8(nameBuf);
     (void)vendorBuf;
     (void)productBuf;
 
@@ -1163,6 +1168,29 @@ constexpr wchar_t kEditorContainerClass[] = L"JasonParkBridgeEditorHost";
 
 inline LRESULT CALLBACK editorContainerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_NCCREATE: {
+            const CREATESTRUCTW* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                              reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return TRUE;
+        }
+        case WM_CLOSE: {
+            // v1.3 stable mode: closing the floating window only hides it. The
+            // plug-in editor stays open inside the helper process (effEditClose
+            // is NOT sent) and the host-side control panel can bring it back.
+            HelperContext* c = reinterpret_cast<HelperContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (c && c->guiDetached) {
+                ShowWindow(hwnd, SW_HIDE);
+                if (c->shm) {
+                    fetchAnd32(c->shm->gui.flags,
+                               ~static_cast<uint32_t>(kGuiWindowVisible),
+                               std::memory_order_acq_rel);
+                }
+                JPB_HLOG("gui: detached window closed -> hidden (plug-in editor stays open)");
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         case WM_ERASEBKGND:
             // The editor paints every pixel of its own UI. Never erase with a
             // background brush (that is what turned the slot solid black).
@@ -1417,6 +1445,7 @@ inline void destroyEditorContainer(HelperContext& ctx) {
     HWND c = ctx.guiContainer;
     ctx.guiContainer = nullptr;
     ctx.guiHostHwnd = nullptr;
+    ctx.guiDetached = false;
     if (!c || !IsWindow(c)) return;
     ShowWindow(c, SW_HIDE);
     HWND hostParent = GetParent(c);
@@ -1492,6 +1521,37 @@ inline void queryEditorRectGui(HelperContext& ctx) {
     }
 }
 
+// v1.3 stable mode: resize the helper-owned top-level editor window so its
+// CLIENT area becomes cw x ch (the caption/frame is kept).
+inline void resizeDetachedWindow(HWND h, int cw, int ch) {
+    if (!h || !IsWindow(h) || cw <= 0 || ch <= 0) return;
+    RECT rc{0, 0, cw, ch};
+    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(h, GWL_STYLE));
+    const DWORD ex = static_cast<DWORD>(GetWindowLongPtrW(h, GWL_EXSTYLE));
+    AdjustWindowRectEx(&rc, style, FALSE, ex);
+    const int outW = rc.right - rc.left;
+    const int outH = rc.bottom - rc.top;
+    SetWindowPos(h, nullptr, 0, 0, outW, outH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    JPB_HLOG("gui: detached window resized hwnd=%p client=%dx%d outer=%dx%d", static_cast<void*>(h), cw,
+             ch, outW, outH);
+}
+
+// Builds the floating window title into a fixed buffer (no C++ objects: the
+// GUI thread contains MSVC __try blocks, and C2712 forbids unwinding objects).
+inline void buildDetachedTitle(const char* pluginNameUtf8, wchar_t* dst, int cap) {
+    if (!dst || cap <= 0) return;
+    dst[0] = 0;
+    const char* src = (pluginNameUtf8 && pluginNameUtf8[0]) ? pluginNameUtf8 : "Plug-in";
+    int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, cap - 1);
+    if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, src, -1, dst, cap - 1);
+    if (n <= 0) n = 0;
+    int len = n > 0 ? (n - 1) : 0;  // exclude the terminating NUL
+    if (len > cap - 1) len = cap - 1;
+    static const wchar_t kSuffix[] = L"  \u00B7  JasonPark Bridge";
+    for (int i = 0; kSuffix[i] && len < cap - 1; ++i) dst[len++] = kSuffix[i];
+    dst[len] = 0;
+}
+
 inline DWORD WINAPI guiThreadProc(LPVOID param) {
     HelperContext& ctx = *reinterpret_cast<HelperContext*>(param);
 
@@ -1518,6 +1578,25 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
                 JPB_SEH_EXCEPT(code) {
                     guiThreadCrash(ctx, code);
                     editorOpen = false;
+                }
+            }
+            if (editorOpen && ctx.guiDetached && ctx.guiContainer && IsWindow(ctx.guiContainer) &&
+                ctx.shm) {
+                // v1.3 stable mode: follow audioMasterSizeWindow requests by
+                // resizing the helper-owned floating window directly.
+                const uint64_t rs = load64(ctx.shm->gui.resizeSeq, std::memory_order_acquire);
+                if (rs != ctx.lastGuiResizeSeq && rs != 0) {
+                    ctx.lastGuiResizeSeq = rs;
+                    const int rw = ctx.shm->gui.width;
+                    const int rh = ctx.shm->gui.height;
+                    if (rw > 0 && rh > 0 &&
+                        (rw != ctx.guiRectRight.load() || rh != ctx.guiRectBottom.load())) {
+                        ctx.guiRectLeft.store(0);
+                        ctx.guiRectTop.store(0);
+                        ctx.guiRectRight.store(rw);
+                        ctx.guiRectBottom.store(rh);
+                        resizeDetachedWindow(ctx.guiContainer, rw, rh);
+                    }
                 }
             }
             if (editorOpen && ctx.guiOpenTick != 0 && !ctx.guiLoggedStats &&
@@ -1553,7 +1632,30 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
             int ew = 0;
             int eh = 0;
             const bool hostValid = host && IsWindow(host);
+            // v1.3 stable mode: no valid host parent window -> the editor is
+            // opened in a helper-owned top-level floating window (no
+            // cross-process SetParent at all).
+            const bool detached = !hostValid;
+            if (editorOpen && detached && ctx.guiContainer && IsWindow(ctx.guiContainer)) {
+                // The editor is already open in its floating window (the host
+                // re-opened its plug-in window): never call effEditOpen twice,
+                // just bring the existing window back.
+                ShowWindow(ctx.guiContainer, SW_SHOWNORMAL);
+                SetWindowPos(ctx.guiContainer, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetForegroundWindow(ctx.guiContainer);
+                if (ctx.shm) {
+                    fetchOr32(ctx.shm->gui.flags, kGuiEditorOpen | kGuiDetached | kGuiWindowVisible,
+                              std::memory_order_acq_rel);
+                }
+                JPB_HLOG("gui: detached editor already open -> shown again (hwnd=%p)",
+                         static_cast<void*>(ctx.guiContainer));
+                ctx.guiResult.store(1);
+                SetEvent(ctx.guiDoneEvent);
+                continue;
+            }
             if (ctx.guiContainer) destroyEditorContainer(ctx);
+            ctx.guiDetached = detached;
             logWindowInfo("gui: editOpen host", host);
             matchThreadDpiToHost(hostValid ? host : nullptr);
 
@@ -1567,15 +1669,45 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
                 }
                 if (ensureEditorContainerClass()) {
                     SetLastError(0);
-                    container = CreateWindowExW(0, kEditorContainerClass, L"",
-                                                WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                                                -32000, -32000, ew, eh, nullptr, nullptr,
-                                                GetModuleHandleW(nullptr), nullptr);
+                    if (detached) {
+                        const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX |
+                                            WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+                        const DWORD exstyle = WS_EX_APPWINDOW;
+                        RECT wr{0, 0, ew, eh};
+                        AdjustWindowRectEx(&wr, style, FALSE, exstyle);
+                        const int outW = wr.right - wr.left;
+                        const int outH = wr.bottom - wr.top;
+                        // Center on the monitor of the foreground window (the DAW).
+                        HWND fg = GetForegroundWindow();
+                        HMONITOR mon = MonitorFromWindow(fg ? fg : GetDesktopWindow(),
+                                                         MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        int x = 120;
+                        int y = 120;
+                        if (mon && GetMonitorInfoW(mon, &mi)) {
+                            x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - outW) / 2;
+                            y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - outH) / 2;
+                        }
+                        wchar_t titleBuf[200];
+                        buildDetachedTitle(ctx.pluginName.c_str(), titleBuf, 200);
+                        container = CreateWindowExW(exstyle, kEditorContainerClass, titleBuf,
+                                                    style, x, y, outW, outH, nullptr, nullptr,
+                                                    GetModuleHandleW(nullptr), &ctx);
+                        JPB_HLOG("gui: detached window created hwnd=%p client=%dx%d outer=%dx%d "
+                                 "at=(%d,%d)",
+                                 static_cast<void*>(container), ew, eh, outW, outH, x, y);
+                    } else {
+                        container = CreateWindowExW(0, kEditorContainerClass, L"",
+                                                    WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                                    -32000, -32000, ew, eh, nullptr, nullptr,
+                                                    GetModuleHandleW(nullptr), &ctx);
+                    }
                     if (container) {
                         ctx.guiContainer = container;
                         ctx.guiHostHwnd = hostValid ? host : nullptr;
-                        JPB_HLOG("gui: container created hwnd=%p size=%dx%d",
-                                 static_cast<void*>(container), ew, eh);
+                        JPB_HLOG("gui: container created hwnd=%p size=%dx%d detached=%d",
+                                 static_cast<void*>(container), ew, eh, detached ? 1 : 0);
                     } else {
                         JPB_HLOG("gui: CreateWindowExW(container) failed err=%lu",
                                  static_cast<unsigned long>(GetLastError()));
@@ -1591,9 +1723,10 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
                     ret = 0;
                 }
                 const DWORD openErr = GetLastError();
-                JPB_HLOG("gui: effEditOpen parent=%p (ownContainer=%d hostValid=%d) ret=%lld err=%lu",
+                JPB_HLOG("gui: effEditOpen parent=%p (ownContainer=%d hostValid=%d detached=%d) "
+                         "ret=%lld err=%lu",
                          static_cast<void*>(parentForPlugin), container ? 1 : 0,
-                         hostValid ? 1 : 0, static_cast<long long>(ret),
+                         hostValid ? 1 : 0, detached ? 1 : 0, static_cast<long long>(ret),
                          static_cast<unsigned long>(openErr));
             }
             if (code != 0) {
@@ -1604,7 +1737,14 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
             if (editorOpen && container) {
                 logChildWindows("gui: children after effEditOpen", container, 16);
                 bool embedded = false;
-                if (hostValid) {
+                if (detached) {
+                    // v1.3 stable mode: the editor lives in the helper's own
+                    // top-level window. Nothing is reparented into the host.
+                    ctx.guiHostHwnd = nullptr;
+                    ctx.lastGuiResizeSeq = ctx.shm ? load64(ctx.shm->gui.resizeSeq,
+                                                           std::memory_order_acquire)
+                                                   : 0;
+                } else if (hostValid) {
                     embedded = embedContainerInHost(container, host, ew, eh);
                     if (embedded) ctx.guiHostHwnd = host;
                 } else {
@@ -1618,7 +1758,9 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
                 if (ew2 > 0 && eh2 > 0 && (ew2 != ew || eh2 != eh)) {
                     ew = ew2;
                     eh = eh2;
-                    if (embedded) {
+                    if (detached) {
+                        resizeDetachedWindow(container, ew, eh);
+                    } else if (embedded) {
                         SetWindowPos(container, nullptr, 0, 0, ew, eh,
                                      SWP_NOZORDER | SWP_NOACTIVATE);
                         JPB_HLOG("gui: container resized after open to %dx%d", ew, eh);
@@ -1645,6 +1787,26 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
                     if (topCode != 0) guiThreadCrash(ctx, topCode);
                     if (idleCode != 0) guiThreadCrash(ctx, idleCode);
                 }
+                if (detached) {
+                    // Stable mode: fit the plug-in child window(s), then show the
+                    // floating editor and bring it to the front.
+                    normalizePluginChildWindows(container, ew, eh);
+                    ShowWindow(container, SW_SHOWNORMAL);
+                    SetWindowPos(container, HWND_TOP, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetForegroundWindow(container);
+                    RedrawWindow(container, nullptr, nullptr,
+                                 RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                    UpdateWindow(container);
+                    if (ctx.shm) {
+                        fetchOr32(ctx.shm->gui.flags,
+                                  kGuiDetached | kGuiWindowVisible,
+                                  std::memory_order_acq_rel);
+                    }
+                    JPB_HLOG("gui: detached window shown hwnd=%p visible=%d foreground=%d",
+                             static_cast<void*>(container), IsWindowVisible(container) ? 1 : 0,
+                             GetForegroundWindow() == container ? 1 : 0);
+                }
                 if (embedded) {
                     logChildWindows("gui: children after embed", container, 16);
                     RedrawWindow(container, nullptr, nullptr,
@@ -1669,7 +1831,9 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
             ctx.editorOpen.store(editorOpen);
             ctx.guiResult.store(static_cast<uint32_t>(ret));
             if (editorOpen) {
-                fetchOr32(ctx.shm->gui.flags, kGuiEditorOpen, std::memory_order_acq_rel);
+                uint32_t openFlags = kGuiEditorOpen;
+                if (detached) openFlags |= kGuiDetached | kGuiWindowVisible;
+                fetchOr32(ctx.shm->gui.flags, openFlags, std::memory_order_acq_rel);
                 queryEditorRectGui(ctx);
             }
         } else if (cmd == kGuiCmdClose) {
@@ -1687,8 +1851,35 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
             ctx.guiOpenTick = 0;
             ctx.editorOpen.store(false);
             ctx.guiResult.store(1);
-            fetchAnd32(ctx.shm->gui.flags, ~static_cast<uint32_t>(kGuiEditorOpen),
+            fetchAnd32(ctx.shm->gui.flags,
+                       ~static_cast<uint32_t>(kGuiEditorOpen | kGuiDetached | kGuiWindowVisible),
                        std::memory_order_acq_rel);
+        } else if (cmd == kGuiCmdShow) {
+            // v1.3 detached: show + foreground the floating editor window.
+            if (editorOpen && ctx.guiContainer && IsWindow(ctx.guiContainer)) {
+                ShowWindow(ctx.guiContainer, SW_SHOWNORMAL);
+                SetWindowPos(ctx.guiContainer, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetForegroundWindow(ctx.guiContainer);
+                if (ctx.shm) {
+                    fetchOr32(ctx.shm->gui.flags, kGuiWindowVisible, std::memory_order_acq_rel);
+                }
+                JPB_HLOG("gui: detached window shown/foreground hwnd=%p",
+                         static_cast<void*>(ctx.guiContainer));
+                ctx.guiResult.store(1);
+            } else {
+                ctx.guiResult.store(0);
+            }
+        } else if (cmd == kGuiCmdHide) {
+            if (ctx.guiContainer && IsWindow(ctx.guiContainer)) {
+                ShowWindow(ctx.guiContainer, SW_HIDE);
+                if (ctx.shm) {
+                    fetchAnd32(ctx.shm->gui.flags, ~static_cast<uint32_t>(kGuiWindowVisible),
+                               std::memory_order_acq_rel);
+                }
+                JPB_HLOG("gui: detached window hidden hwnd=%p", static_cast<void*>(ctx.guiContainer));
+            }
+            ctx.guiResult.store(1);
         } else if (cmd == kGuiCmdResize) {
             const int rw = ctx.guiResizeW;
             const int rh = ctx.guiResizeH;
@@ -1706,12 +1897,16 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
                     fetchOr32(g.flags, kGuiRectValid, std::memory_order_acq_rel);
                 }
                 if (ctx.guiContainer && IsWindow(ctx.guiContainer)) {
-                    SetWindowPos(ctx.guiContainer, nullptr, 0, 0, rw, rh,
-                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (ctx.guiDetached) {
+                        resizeDetachedWindow(ctx.guiContainer, rw, rh);
+                    } else {
+                        SetWindowPos(ctx.guiContainer, nullptr, 0, 0, rw, rh,
+                                     SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
                     RedrawWindow(ctx.guiContainer, nullptr, nullptr,
                                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-                    JPB_HLOG("gui: host resize container=%p -> %dx%d",
-                             static_cast<void*>(ctx.guiContainer), rw, rh);
+                    JPB_HLOG("gui: host resize container=%p -> %dx%d detached=%d",
+                             static_cast<void*>(ctx.guiContainer), rw, rh, ctx.guiDetached ? 1 : 0);
                 }
                 if (editorOpen && ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
                     DWORD idleCode = 0;
@@ -1772,7 +1967,8 @@ inline bool sendGuiCommand(HelperContext& ctx, int cmd, HWND parent, uint32_t ti
                            uint32_t& result) {
     result = 0;
     if (!ctx.guiThread || !ctx.guiWakeEvent || !ctx.guiDoneEvent) return false;
-    if (parent) ctx.guiParentHwnd = parent;
+    // Always overwrite: nullptr means "detached" for kGuiCmdOpen.
+    ctx.guiParentHwnd = parent;
     ResetEvent(ctx.guiDoneEvent);
     ctx.guiCommand.store(cmd);
     SetEvent(ctx.guiWakeEvent);
@@ -1787,6 +1983,7 @@ inline void serviceControlRequest(HelperContext& ctx) {
     const uint64_t reqSeq = load64(c.reqSeq, std::memory_order_acquire);
     if (reqSeq == ctx.lastCallSeq) return;
     ctx.lastCallSeq = reqSeq;
+    const ULONGLONG callT0 = GetTickCount64();
 
     const uint32_t kind = load32(c.kind, std::memory_order_relaxed);
     const int32_t opcode = c.opcode;
@@ -1856,21 +2053,32 @@ inline void serviceControlRequest(HelperContext& ctx) {
                     result = 1;
                     break;
                 }
-                case CallKind::kMainsChanged:
+                case CallKind::kMainsChanged: {
                     // audioActive gates the helper's user-mode request spin:
                     // started -> short spin before sleeping, stopped -> sleep at once.
-                    JPB_HLOG("mainsChanged: value=%lld", static_cast<long long>(value));
+                    JPB_HLOG("mainsChanged: value=%lld start", static_cast<long long>(value));
+                    const ULONGLONG mainT0 = GetTickCount64();
                     ctx.audioActive.store(value != 0, std::memory_order_release);
                     helperSetAudioActive(s, value != 0);
                     if (value != 0) {
                         e->dispatcher(e, effMainsChanged, 0, 1, nullptr, 0.0f);
+                        const ULONGLONG t1 = GetTickCount64();
                         e->dispatcher(e, effStartProcess, 0, 0, nullptr, 0.0f);
+                        const ULONGLONG t2 = GetTickCount64();
+                        JPB_HLOG("mainsChanged: value=1 done in %llu ms (effMainsChanged=%llu ms, "
+                                 "effStartProcess=%llu ms)",
+                                 static_cast<unsigned long long>(t2 - mainT0),
+                                 static_cast<unsigned long long>(t1 - mainT0),
+                                 static_cast<unsigned long long>(t2 - t1));
                     } else {
                         e->dispatcher(e, effStopProcess, 0, 0, nullptr, 0.0f);
                         e->dispatcher(e, effMainsChanged, 0, 0, nullptr, 0.0f);
+                        JPB_HLOG("mainsChanged: value=0 done in %llu ms",
+                                 static_cast<unsigned long long>(GetTickCount64() - mainT0));
                     }
                     result = 1;
                     break;
+                }
                 case CallKind::kGetChunk: {
                     void* ptr = nullptr;
                     int64_t n = e->dispatcher(e, effGetChunk, index, 0,
@@ -2125,9 +2333,35 @@ inline void serviceControlRequest(HelperContext& ctx) {
                 case CallKind::kEditClose: {
                     uint32_t ok = 0;
                     bool sent = sendGuiCommand(ctx, kGuiCmdClose, nullptr, 5000, ok);
-                    fetchAnd32(s.gui.flags, ~static_cast<uint32_t>(kGuiEditorOpen));
+                    fetchAnd32(s.gui.flags,
+                               ~static_cast<uint32_t>(kGuiEditorOpen | kGuiDetached | kGuiWindowVisible));
                     result = (sent && ok) ? 1 : 0;
                     if (!sent) appendReply("editor close timeout");
+                    break;
+                }
+                case CallKind::kEditShow: {
+                    // v1.3 stable mode: open the detached editor if needed, then
+                    // show + foreground its floating window.
+                    uint32_t ok = 0;
+                    bool sent = false;
+                    if (!ctx.editorOpen.load(std::memory_order_acquire)) {
+                        sent = sendGuiCommand(ctx, kGuiCmdOpen, nullptr, 4000, ok);
+                    } else {
+                        sent = sendGuiCommand(ctx, kGuiCmdShow, nullptr, 2000, ok);
+                    }
+                    JPB_HLOG("editShow: sent=%d ok=%u", sent ? 1 : 0, ok ? 1u : 0u);
+                    result = (sent && ok) ? 1 : 0;
+                    if (!sent) {
+                        finalState = kCallError;
+                        appendReply("editor show timeout");
+                    }
+                    break;
+                }
+                case CallKind::kEditHide: {
+                    uint32_t ok = 0;
+                    bool sent = sendGuiCommand(ctx, kGuiCmdHide, nullptr, 2000, ok);
+                    JPB_HLOG("editHide: sent=%d ok=%u", sent ? 1 : 0, ok ? 1u : 0u);
+                    result = (sent && ok) ? 1 : 0;
                     break;
                 }
                 case CallKind::kEditResize: {
@@ -2212,6 +2446,11 @@ inline void serviceControlRequest(HelperContext& ctx) {
     }
 
     // publish response
+    const ULONGLONG callMs = GetTickCount64() - callT0;
+    if (callMs >= 250) {
+        JPB_HLOG("slow control call: kind=%u index=%d took %llu ms (state=%u)", kind,
+                 index, static_cast<unsigned long long>(callMs), finalState);
+    }
     c.result = result;
     c.result32 = result32;
     c.dataBytes = outBytes;
@@ -2565,10 +2804,27 @@ inline bool parseArgs(Args& a) {
 // ---------------------------------------------------------------------------
 //  Helper mode entry
 // ---------------------------------------------------------------------------
+// v1.3: the helper's main thread is the thread that called VSTPluginMain /
+// effOpen, i.e. the plug-in's "host main thread". Real hosts pump messages on
+// that thread, and some plug-ins (SynthEdit based ones such as Memorymoon
+// create hidden notify windows there) rely on it. Pump everything that was
+// posted to a window owned by this thread.
+inline void pumpControlThreadMessages() {
+    MSG msg;
+    int n = 0;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        if (++n >= 64) break;  // keep the control loop responsive
+    }
+}
+
 inline int runHelperMode(const Args& args) {
     HelperContext ctx;
     ctx.dllPath = args.dllPath;
     g_ctx = &ctx;
+    // Give the plug-in the same COM apartment a normal host main thread has.
+    const HRESULT comInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     ctx.shmMapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, args.shmName.c_str());
     if (!ctx.shmMapping) return 1;
@@ -2662,7 +2918,14 @@ inline int runHelperMode(const Args& args) {
 
     bool parentGone = false;
     for (;;) {
-        DWORD w = WaitForMultipleObjects(static_cast<DWORD>(handleCount), waitHandles, FALSE, 500);
+        // v1.3: pump messages posted to windows owned by this thread (the
+        // plug-in's "host main thread") while waiting for control requests.
+        DWORD w = MsgWaitForMultipleObjectsEx(static_cast<DWORD>(handleCount), waitHandles, 500,
+                                              QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (w == WAIT_OBJECT_0 + static_cast<DWORD>(handleCount)) {
+            pumpControlThreadMessages();
+            continue;
+        }
         if (w == WAIT_TIMEOUT) {
             store64(s.header.heartbeat, GetTickCount64() - s.header.bootTickMs,
                     std::memory_order_relaxed);
@@ -2676,7 +2939,10 @@ inline int runHelperMode(const Args& args) {
         if (w == WAIT_OBJECT_0) {
             serviceControlRequest(ctx);
             if (ctx.shutdown.load(std::memory_order_acquire)) break;
+            pumpControlThreadMessages();
+            continue;
         }
+        break;  // WAIT_FAILED / unexpected: handles closed -> exit, never hang
     }
     (void)parentGone;
 
@@ -2734,6 +3000,7 @@ inline int runHelperMode(const Args& args) {
     if (ctx.guiWakeEvent) CloseHandle(ctx.guiWakeEvent);
     if (ctx.guiDoneEvent) CloseHandle(ctx.guiDoneEvent);
     g_ctx = nullptr;
+    if (SUCCEEDED(comInit)) CoUninitialize();
     return 0;
 }
 
