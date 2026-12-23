@@ -787,84 +787,79 @@ inline void audioCpuPause() noexcept {
 // MMCSS "Pro Audio" real-time priority. avrt.dll is loaded dynamically so the
 // helper keeps zero link-time dependency on it; if loading or MMCSS fails the
 // caller falls back to THREAD_PRIORITY_TIME_CRITICAL and logs the reason.
-struct ProAudioMmcss {
-    using AvSetMmThreadCharacteristicsWFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
-    using AvSetMmThreadPriorityFn = BOOL(WINAPI*)(HANDLE, int);
-    using AvRevertMmThreadCharacteristicsFn = BOOL(WINAPI*)(HANDLE);
-
-    static constexpr int kAvrtPriorityCritical = 2;  // AVRT_PRIORITY_CRITICAL
-
-    HMODULE module = nullptr;
-    HANDLE task = nullptr;
-    DWORD taskIndex = 0;
-    bool critical = false;
-    DWORD lastError = 0;
-    AvRevertMmThreadCharacteristicsFn revert = nullptr;
-
-    ProAudioMmcss() = default;
-    ProAudioMmcss(const ProAudioMmcss&) = delete;
-    ProAudioMmcss& operator=(const ProAudioMmcss&) = delete;
-    ~ProAudioMmcss() { release(); }
-
-    template <typename Fn>
-    static Fn procAddress(HMODULE mod, const char* name, const char* alt = nullptr) {
-        FARPROC raw = GetProcAddress(mod, name);
-        if (!raw && alt) raw = GetProcAddress(mod, alt);
-        Fn fn = nullptr;
-        static_assert(sizeof(fn) == sizeof(raw), "function pointer size");
-        std::memcpy(&fn, &raw, sizeof(fn));
-        return fn;
-    }
-
-    bool acquire() {
-        lastError = 0;
-        module = LoadLibraryW(L"avrt.dll");
-        if (!module) {
-            lastError = GetLastError();
-            return false;
-        }
-        // x86 stdcall exports may be decorated on some builds; try both names.
-        auto setChar = procAddress<AvSetMmThreadCharacteristicsWFn>(
-            module, "AvSetMmThreadCharacteristicsW", "_AvSetMmThreadCharacteristicsW@8");
-        auto setPri = procAddress<AvSetMmThreadPriorityFn>(module, "AvSetMmThreadPriority",
-                                                           "_AvSetMmThreadPriority@8");
-        revert = procAddress<AvRevertMmThreadCharacteristicsFn>(
-            module, "AvRevertMmThreadCharacteristics", "_AvRevertMmThreadCharacteristics@4");
-        if (!setChar || !setPri || !revert) {
-            lastError = ERROR_PROC_NOT_FOUND;
-            release();
-            return false;
-        }
-        DWORD idx = 0;
-        task = setChar(L"Pro Audio", &idx);
-        if (!task) {
-            lastError = GetLastError();
-            release();
-            return false;
-        }
-        taskIndex = idx;
-        critical = setPri(task, kAvrtPriorityCritical) != FALSE;
-        return true;
-    }
-
-    void release() {
-        if (revert && task) revert(task);
-        task = nullptr;
-        revert = nullptr;
-        if (module) {
-            FreeLibrary(module);
-            module = nullptr;
-        }
-    }
+// POD state + free functions on purpose: audioThreadProc contains MSVC __try
+// blocks, and C2712 forbids objects that need unwinding (destructors) there.
+struct ProAudioState {
+    HMODULE module;
+    HANDLE task;
+    DWORD taskIndex;
+    bool critical;
+    DWORD lastError;
+    BOOL (WINAPI* revert)(HANDLE);
 };
+
+template <typename Fn>
+inline Fn proAudioProcAddress(HMODULE mod, const char* name, const char* alt = nullptr) {
+    FARPROC raw = GetProcAddress(mod, name);
+    if (!raw && alt) raw = GetProcAddress(mod, alt);
+    Fn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(raw), "function pointer size");
+    std::memcpy(&fn, &raw, sizeof(fn));
+    return fn;
+}
+
+inline void proAudioRelease(ProAudioState& st) {
+    if (st.revert && st.task) st.revert(st.task);
+    st.task = nullptr;
+    st.revert = nullptr;
+    if (st.module) {
+        FreeLibrary(st.module);
+        st.module = nullptr;
+    }
+}
+
+inline bool proAudioAcquire(ProAudioState& st) {
+    st = ProAudioState{};
+    st.module = LoadLibraryW(L"avrt.dll");
+    if (!st.module) {
+        st.lastError = GetLastError();
+        return false;
+    }
+    using SetChFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+    using SetPriFn = BOOL(WINAPI*)(HANDLE, int);
+    using RevertFn = BOOL(WINAPI*)(HANDLE);
+    constexpr int kAvrtPriorityCritical = 2;  // AVRT_PRIORITY_CRITICAL
+    // x86 stdcall exports may be decorated on some builds; try both names.
+    auto setChar = proAudioProcAddress<SetChFn>(st.module, "AvSetMmThreadCharacteristicsW",
+                                                "_AvSetMmThreadCharacteristicsW@8");
+    auto setPri = proAudioProcAddress<SetPriFn>(st.module, "AvSetMmThreadPriority",
+                                               "_AvSetMmThreadPriority@8");
+    st.revert = proAudioProcAddress<RevertFn>(st.module, "AvRevertMmThreadCharacteristics",
+                                              "_AvRevertMmThreadCharacteristics@4");
+    if (!setChar || !setPri || !st.revert) {
+        st.lastError = ERROR_PROC_NOT_FOUND;
+        proAudioRelease(st);
+        return false;
+    }
+    DWORD idx = 0;
+    st.task = setChar(L"Pro Audio", &idx);
+    if (!st.task) {
+        st.lastError = GetLastError();
+        proAudioRelease(st);
+        return false;
+    }
+    st.taskIndex = idx;
+    st.critical = setPri(st.task, kAvrtPriorityCritical) != FALSE;
+    return true;
+}
 
 inline DWORD WINAPI audioThreadProc(LPVOID param) {
     HelperContext& ctx = *reinterpret_cast<HelperContext*>(param);
 
     // MMCSS "Pro Audio" + AVRT_PRIORITY_CRITICAL; THREAD_PRIORITY_TIME_CRITICAL
     // fallback when avrt.dll / MMCSS is unavailable.
-    ProAudioMmcss mmcss;
-    if (mmcss.acquire()) {
+    ProAudioState mmcss{};
+    if (proAudioAcquire(mmcss)) {
         JPB_HLOG("audio thread: MMCSS Pro Audio priority (taskIndex=%lu, AVRT_PRIORITY_CRITICAL=%d)",
                  static_cast<unsigned long>(mmcss.taskIndex), mmcss.critical ? 1 : 0);
     } else {
@@ -877,7 +872,7 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
     AudioScratch sc;
     if (!allocAudioScratch(sc)) {
         markThreadCrash(ctx, 0xE0000001u);
-        mmcss.release();
+        proAudioRelease(mmcss);
         return 1;
     }
 
@@ -976,7 +971,7 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
         }
         if (ctx.pluginDead.load(std::memory_order_acquire)) {
             silenceOutputs(ctx, n, useDouble);
-            markThreadCrash(ctx, s.audio.reserved);
+            markThreadCrash(ctx, static_cast<DWORD>(s.audio.reserved));
             helperFinishAudioBlock(s, seq, kAudioCrashed, 0);
             SetEvent(ctx.audioAckEvent);
             continue;
@@ -1084,7 +1079,7 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
     }
 
     freeAudioScratch(sc);
-    mmcss.release();
+    proAudioRelease(mmcss);
     return 0;
 }
 
