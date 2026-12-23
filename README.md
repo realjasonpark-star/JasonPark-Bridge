@@ -1,16 +1,20 @@
-# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지
+# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지 (v1.1)
 
 Windows 전용 VST2(2.4) 브릿지 유틸리티입니다. 32비트(x86) 또는 64비트(x64) VST2 `.dll`을
-**VST 3.8.0(64비트) 플러그인 번들**로 감싸서 최신 DAW에서 불러올 수 있게 합니다.
+**VST 3.8.0(64비트) 단일 파일 `.vst3`** 로 감싸서 최신 DAW(Cubase 13+ 등)에서 불러올 수 있게 합니다.
 
-- **x64 `.dll`**: 64비트 래퍼가 `LoadLibraryW`로 직접 인프로세스 로드 (지연·오버헤드 최소).
-  원하면 `sandbox_x64 = 1`로 x64 헬퍼 격리 실행도 가능.
-- **x86 `.dll`**: Win32 x86 격리 헬퍼 프로세스(`JasonParkBridgeHelper32.exe`)와
-  고정 레이아웃 공유 메모리 + 이벤트 기반 IPC로 통신. 플러그인 크래시·타임아웃이
-  DAW를 죽이지 않고 **무음 출력 + 오류 상태**로 안전 전환됩니다.
-- **빌더 GUI**(`JasonParkBridgeBuilder.exe`): 폴더 스캔 → PE 헤더 사전 필터 →
-  격리 프로브(`--probe`, JSON) → 원클릭 VST3 번들 생성. EQ-01/Peak-01 가족룩의
-  앤티크 브론즈-샴페인 골드 테마.
+- **x64 `.dll`**: 64비트 래퍼가 `LoadLibraryExW(LOAD_WITH_ALTERED_SEARCH_PATH)`로 직접 인프로세스 로드
+  (SEH로 크래시 격리, 지연·오버헤드 최소). `sandbox_x64 = 1`이면 x64 헬퍼 격리 실행.
+- **x86 `.dll`**: Win32 x86 격리 헬퍼 프로세스(`JasonParkBridgeHelper32.exe`)와 고정 레이아웃 공유 메모리
+  + 이벤트 기반 IPC. 플러그인 크래시·타임아웃이 DAW를 죽이지 않고 **무음 출력 + 오류 상태**로 전환됩니다.
+- **플랫 출력(신규)**: 선택한 출력 폴더 **바로 아래에 `플러그인명.vst3` 파일 1개**씩만 생성됩니다.
+  하위 폴더(`Contents/…`), `bridge.ini`, `moduleinfo.json` 없이, 설정은 `.vst3` PE 안의
+  `RCDATA("JPB_CONFIG")` 리소스에 임베드됩니다.
+- **정적 CRT(`/MT`)**: 4개 바이너리 모두 CRT를 정적 링크해 `VCRUNTIME140.dll`/`MSVCP140.dll` 누락으로
+  DAW 스캐너의 `LoadLibrary`가 실패하는 문제를 없앴습니다.
+- **진단 로그**: `%LOCALAPPDATA%\JasonParkBridge\bridge.log`에 스캔·설정·로딩 실패·SEH 크래시를 기록.
+- **스캔 안전성**: `initialize()`는 설정만 읽어 즉시 응답하고, 실제 VST2 DLL/헬퍼 로딩은
+  `setupProcessing` / `setActive(true)` / 에디터 / 상태 복원 시점으로 지연합니다 (Cubase `vst3scanner` 대응).
 
 ---
 
@@ -18,32 +22,30 @@ Windows 전용 VST2(2.4) 브릿지 유틸리티입니다. 32비트(x86) 또는 6
 
 | 파일 | 산출물 | 설명 |
 |---|---|---|
-| `Source/Vst2Abi.h` | 헤더 | 클린룸 최소 VST 2.4 C ABI. Steinberg VST2 SDK 헤더를 재배포/참조하지 않고 공개된 ABI 사실만으로 작성. `static_assert`로 x86/x64 오프셋·크기 검증 (`AEffect` 144/192바이트). |
-| `Source/BridgeProtocol.h` | 헤더 | 버전 관리(`magic='JPB1'`, `version=1.0`) 공유 메모리 IPC. 전 섹션 `alignas(64)`, 고정 폭 필드만 사용(포인터 없음). x86/x64에서 필드 오프셋·전체 크기(`877,696`바이트)가 1바이트도 다르지 않음을 `static_assert`로 보장. |
-| `Source/Helper32/main_helper32.cpp` (+ `Source/Helper/HelperCore.h`) | `JasonParkBridgeHelper32.exe` (Win32 x86) | `--shm/--req/--ack/--dll/--parent-pid`로 구동. MSVC SEH(`__try/__except`)로 플러그인 내부 크래시 포착 → `pluginCrashed=1`. 별도 오디오/컨트롤/GUI 스레드, `WaitForSingleObject(parent)` 고아 방지, `--probe` 모드 포함. |
+| `Source/Vst2Abi.h` | 헤더 | 클린룸 최소 VST 2.4 C ABI. `static_assert`로 x86/x64 오프셋·크기 검증 (`AEffect` 144/192바이트). |
+| `Source/BridgeProtocol.h` | 헤더 | 버전 관리(`magic='JPB1'`, `version=1.0`) 공유 메모리 IPC. 전 섹션 `alignas(64)`, 고정 폭 필드만 사용(포인터 없음), x86/x64 동일 레이아웃(`877,696`바이트). `CallKind::kEditKeyDown/Up` 추가(레이아웃 무변경). |
+| `Source/BridgeLog.h` | 헤더 | `%LOCALAPPDATA%\JasonParkBridge\bridge.log` 진단 로거 (wrapper·Helper32·Helper64 공용). |
+| `Source/Helper32/main_helper32.cpp` (+ `Source/Helper/HelperCore.h`) | `JasonParkBridgeHelper32.exe` (Win32 x86) | `--shm/--req/--ack/--dll/--parent-pid`로 구동. MSVC SEH(`__try/__except`)로 플러그인 내부 크래시 포착 → `pluginCrashed=1`. 별도 오디오/컨트롤/GUI 스레드, `WaitForSingleObject(parent)` 고아 방지(실패 시 Job 객체에 위임), `--probe` 모드 포함. |
 | `Source/Probe64/main_probe64.cpp` | `JasonParkBridgeProbe64.exe` (x64) | x64용 격리 프로브. 같은 소스가 x64 샌드박스 헬퍼(`sandbox_x64=1`)로도 동작. |
-| `Source/Wrapper/BridgeWrapper.cpp` | `JasonParkBridge.vst3` (x64, VST 3.8.0 SDK MIT) | `SingleComponentEffect` 기반 `IAudioProcessor`+`IComponent`+`IEditController`+`IPlugView`. 동적 `IPluginFactory3`(번들 옆 `bridge.ini`의 이름·벤더·FUID·카테고리 반영), `getState/setState`, MIDI/파라미터/타임인포/에디터 연동, 워치독·무음 폴백. |
-| `Source/Builder/BridgeBuilder.cpp` (+ `BuilderLayout.h`) | `JasonParkBridgeBuilder.exe` (x64 GUI) | 스캔→프로브→번들 생성. 레이아웃·팔레트 상수는 `BuilderLayout.h` 한 곳에 정의(미리보기 렌더러와 1:1 공유). |
-| `Source/BridgeConfig.*`, `Fuid.*`, `ModuleInfo.*`, `PeUtil.*`, `JsonUtil.*` | 공용 라이브러리 | `bridge.ini` 파서/직렬화(UTF-8, 한글·공백·특수문자 왕복), 결정론적 FUID, `moduleinfo.json` 생성, PE32/PE32+ 판별·VST2 엔트리 확인, JSON 유틸. |
-| `tests/bridge_test.cpp` | 단위 테스트 | ABI 오프셋/크기, ini 왕복, FUID 충돌/결정성, moduleinfo, PE 판별(가짜 PE 생성), 공유메모리 링버퍼·오디오 핸드셰이크·타임아웃·크래시·고아 감지 모의 테스트. |
-| `ci/build_bridge.ps1` + `.github/workflows/build-bridge.yml` | CI | `windows-latest`에서 x64/Win32 두 구성 빌드 → 테스트 → `dist/JasonPark_Bridge_Windows_x64.zip`. |
+| `Source/Wrapper/BridgeWrapper.cpp` | `JasonParkBridge.vst3` (x64, VST 3.8.0 SDK MIT) | `SingleComponentEffect` 기반 `IAudioProcessor`+`IComponent`+`IEditController`+`IPlugView`. 자체 `BridgePluginFactory`(IPluginFactory3: `getClassInfo`/`getClassInfo2`/`getClassInfoUnicode` 모두 응답). RCDATA 임베드 설정 로드, 지연 백엔드 로딩, SEH 격리, 4096샘플 초과 블록 분할 처리. |
+| `Source/Builder/BridgeBuilder.cpp` (+ `BuilderLayout.h`) | `JasonParkBridgeBuilder.exe` (x64 GUI) | 스캔→프로브→**플랫 `.vst3` 생성 + RCDATA 임베드**. EQ-01/Peak-01 가족룩의 앤티크 브론즈-샴페인 골드 테마. |
+| `Source/BridgeConfig.*`, `Fuid.*`, `ModuleInfo.*`, `PeUtil.*`, `JsonUtil.*` | 공용 라이브러리 | `bridge.ini` 파서/직렬화(UTF-8, `helper_dir` 추가), 아키텍처·경로 포함 결정론적 FUID(v2), PE32/PE32+ 판별·VST2 엔트리 확인, JSON 유틸. |
+| `tests/bridge_test.cpp` | 단위 테스트 | ABI 오프셋/크기, ini 왕복, FUID 충돌/결정성(x86/x64 구분·플랫 폴백), PE 판별, 공유메모리 IPC 모의 테스트. |
+| `ci/build_bridge.ps1` + `.github/workflows/build-bridge.yml` | CI | `windows-latest`에서 x64/Win32 빌드 → 테스트 → `/MT` 정적 CRT 임포트 검증 → `dist/JasonPark_Bridge_Windows_x64.zip`. |
 
-### 번들 구조 (빌더가 생성)
+### 플랫 출력 구조 (빌더가 생성)
 
 ```
-<출력 폴더>/
-  TAL-Chorus-LX.vst3/
-    Contents/
-      x86_64-win/
-        TAL-Chorus-LX.vst3               ← JasonParkBridge.vst3 템플릿 복사
-        JasonParkBridgeHelper32.exe      ← 공용 헬퍼 동봉 (x86 플러그인용)
-        (sandbox_x64=1이면) JasonParkBridgeHelper64.exe
-      Resources/
-        bridge.ini                       ← UTF-8 설정
-        moduleinfo.json                  ← DAW 스캐너용 이름·벤더·FUID
+<선택한 출력 폴더>/
+  TAL-Chorus-LX.vst3                ← 단일 파일 (래퍼 PE + RCDATA "JPB_CONFIG" 임베드)
+  My Synth.vst3                     ← 단일 파일
+  JasonParkBridgeHelper32.exe       ← 1개 공용 (x86 DLL을 하나라도 선택하면 복사)
+  JasonParkBridgeHelper64.exe       ← (64비트 샌드박스 체크 시에만)
 ```
 
-### `bridge.ini` 예시
+- 하위 폴더, `bridge.ini`, `moduleinfo.json`을 만들지 않습니다.
+- `JPB_CONFIG` 임베드가 실패하면(파일 잠김 등) 같은 폴더에 `<이름>.bridge.ini` 사이드카로 대체 기록합니다.
+- 설정(`dll_path`, `arch`, `name`, `vendor`, `uid`, `helper_dir`, 타임아웃 등)은 아래 예시와 같은 ini 텍스트 그대로입니다:
 
 ```ini
 # JasonPark Bridge configuration (UTF-8)
@@ -78,12 +80,18 @@ editor_height = 0
 [timeouts]
 rt_timeout_ms = 250
 ctrl_timeout_ms = 5000
+helper_dir = "C:\Users\...\Downloads\JasonPark_Bridge_Windows_x64"
 ```
 
-- 파서는 UTF-8 BOM, CRLF/LF, `#`/`;` 주석, 따옴표 이스케이프(`\\ \" \n \t \uXXXX`)와
-  따옴표 없는 Windows 경로를 모두 지원합니다. 알 수 없는 키는 무시(전방 호환).
-- `rt_timeout_ms`(오디오 스레드)와 `ctrl_timeout_ms`(컨트롤 RPC)는 분리된 워치독
-  타임아웃입니다.
+### 래퍼의 설정 탐색 순서
+
+1. 자기 HMODULE의 PE 리소스 `RCDATA / JPB_CONFIG` (플랫 단일 파일)
+2. `<vst3 폴더>\<이름>.bridge.ini` (사이드카)
+3. `<vst3 폴더>\bridge.ini`
+4. (구버전 번들 호환) `<이름>.vst3\Contents\Resources\bridge.ini`, `<이름>.vst3\Resources\bridge.ini`
+
+설정을 전혀 찾지 못해도 `GetPluginFactory`는 **항상 정상 팩토리를 반환**합니다. 이름은 파일 stem,
+FUID는 모듈 전체 경로 해시로 빌드해 DAW 목록에 뜨긴 하되, `bridge.log`에 원인을 남기고 무음 상태가 됩니다.
 
 ---
 
@@ -103,15 +111,6 @@ ctrl_timeout_ms = 5000
 | `AudioBuffers` | 91,264 | 786,432 | Planar `float[8][4096]`×2 + `double[8][4096]`×2 |
 | **합계** | | **877,696** | 상태 청크용 별도 매핑 `<shm>_chunk` (8 MiB) |
 
-- **오디오 스레드**: 할당 0건, 락 없음. 호스트가 버퍼를 채우고 `requestSeq`를 올린 뒤
-  auto-reset 이벤트로 신호 → 헬퍼가 처리 후 `doneSeq` 설정 + ACK 이벤트. 대기는
-  `WaitForSingleObject`(타임아웃)로만 이루어져 busy-wait를 하지 않습니다.
-- **크래시 격리**: SEH 예외/타임아웃 시 `pluginCrashed=1`, `status |= kStCrashed|kStError`,
-  호스트는 이후 블록을 무음으로 출력하고 컨트롤 호출은 즉시 오류를 반환합니다.
-- **고아 방지**: 헬퍼는 `OpenProcess(SYNCHRONIZE, parentPid)` 핸들을 컨트롤 루프의
-  `WaitForMultipleObjects`에 포함해 DAW 종료 시 스스로 정리합니다. 래퍼도
-  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job에 헬퍼를 묶어 이중 보호합니다.
-
 ---
 
 ## 3. 빌드
@@ -119,12 +118,11 @@ ctrl_timeout_ms = 5000
 ### GitHub Actions (권장)
 
 1. 새 퍼블릭 저장소 `JasonPark-Bridge`를 만들고 이 폴더의 파일을 푸시합니다.
-2. **`.github/workflows/build-bridge.yml`(14줄)** 을 저장소 웹 편집기에서 1회 커밋합니다.
-   (Pickle의 GitHub App 토큰에는 `workflows` 권한이 없어 웹 커밋이 필요합니다.)
-3. Actions가 `windows-latest`에서:
+2. `.github/workflows/build-bridge.yml`(워크플로)이 `windows-latest`에서:
    - `cmake -A x64` → `JasonParkBridge.vst3`, `JasonParkBridgeBuilder.exe`,
      `JasonParkBridgeProbe64.exe`, `JasonParkBridgeTests.exe` 빌드·테스트
    - `cmake -A Win32` → `JasonParkBridgeHelper32.exe` 빌드
+   - `/MT` 정적 CRT 임포트 검증(`dumpbin /dependents`에 `VCRUNTIME/MSVCP` 없음 확인)
    - `dist/JasonPark_Bridge_Windows_x64.zip` 업로드
 
 ### 로컬 (Visual Studio 2022 이상)
@@ -138,6 +136,8 @@ cmake --build build_x86 --config Release --target JasonParkBridgeHelper32 --para
 
 VST 3 SDK는 `FetchContent`로 `steinbergmedia/vst3sdk` 태그 `v3.8.0_build_66`(MIT)의
 `base;pluginterfaces;public.sdk;cmake` 서브모듈만 받아 링크합니다.
+`CMakeLists.txt` 상단에서 `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>`로
+모든 타깃(및 FetchContent SDK 정적 라이브러리)을 `/MT`로 빌드합니다.
 
 ---
 
@@ -149,39 +149,68 @@ VST 3 SDK는 `FetchContent`로 `steinbergmedia/vst3sdk` 태그 `v3.8.0_build_66`
    - PE 헤더로 x86(`0x014c`)/x64(`0x8664`) 판별, `.dll` 아니거나 VST2 엔트리
      (`VSTPluginMain`/`main`)가 없는 파일은 사전 제외.
    - 격리 프로세스(`Helper32 --probe` / `Probe64 --probe`)가 JSON 메타데이터를 회수.
-     크래시·타임아웃 파일은 해당 행만 `오류 · 크래시/타임아웃`으로 표시.
-3. 목록에서 체크 선택 → **[BRIDGE 생성]** → 지정한 출력 폴더에 VST3 번들 생성.
-4. DAW에서 VST3 스캔 후 `JasonPark Bridged` 폴더를 추가.
+3. 목록에서 체크 선택 → **[BRIDGE 생성]** → 선택한 출력 폴더 바로 아래에 `<이름>.vst3` 파일이 생성됩니다.
+   같은 이름의 구버전 `<이름>.vst3` **폴더**가 있으면 그 폴더만 지우고 플랫 파일로 대체합니다.
+4. DAW에서 VST3 스캔(폴더 추가) 후 목록에서 확인합니다.
 
 ---
 
-## 5. 검증 결과 (빌드 전 로컬 검증)
+## 5. 진단 로그 (`bridge.log`)
 
-- **Zig Clang 22.1.8** (`zig c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror`):
-  - 공용 라이브러리 + `tests/bridge_test.cpp` 네이티브 빌드·실행: **PASS 3539 / FAIL 0**
-  - ABI `static_assert` 교차 검증: `x86-windows-gnu`(32비트) 및 `x86_64-windows-gnu`,
-    `x86_64-linux-gnu` 모두 **오류 0 · 경고 0**
-  - `BridgeWrapper.cpp` (`-target x86_64-windows-gnu`, VST 3.8.0 SDK 헤더 포함):
-    **오류 0 · 경고 0**
-  - `main_helper32.cpp` (`-target x86-windows-gnu`): **오류 0 · 경고 0**
-  - `main_probe64.cpp` (`-target x86_64-windows-gnu`): **오류 0 · 경고 0**
-  - `BridgeBuilder.cpp` (`-target x86_64-windows-gnu`): **오류 0 · 경고 0**
-- **UI 프리뷰**: `downloads/jasonpark_bridge_builder_ui_preview.png` (1200×780, 1:1) —
-  `BuilderLayout.h` 상수를 스크립트가 직접 파싱해 렌더(`tools/make_builder_preview.py`).
-- **소스 패키지**: `downloads/JasonPark_Bridge_소스.zip`.
-
-> 참고: `BridgeWrapper.cpp`·헬퍼의 MSVC 전용 SEH(`__try/__except`)는 로컬 Clang
-> 교차 컴파일에서 폴백 매크로로 문법 검증되었고, 실제 SEH 경로는 Windows CI에서
-> MSVC로 빌드됩니다. CI 첫 실행에서 VST3 SDK FetchContent와 MSVC 빌드가 확인됩니다.
+- 위치: **`%LOCALAPPDATA%\JasonParkBridge\bridge.log`** (UTF-8, append).
+- 기록 내용:
+  - 래퍼: 모듈 경로, 설정 출처(`resource`/`ini`/`none`)·파싱 오류, 이름/벤더/FUID/버스/파라미터,
+    `GetPluginFactory` 결과, 백엔드 로딩 시작·성공·실패 사유(`LoadLibrary` 오류 코드, DLL 없음,
+    헬퍼 경로/실행 실패/초기화 타임아웃, SEH 예외 코드), 미지원 `audioMaster` opcode, 워치독 타임아웃.
+  - Helper32/Helper64: `--dll` 로드 경로, `LoadLibrary`/엔트리/초기화 실패, SEH 크래시, 부모 감시 실패 시 대체 동작.
+- 확인 예:
+  ```powershell
+  notepad "$env:LOCALAPPDATA\JasonParkBridge\bridge.log"
+  Get-Content "$env:LOCALAPPDATA\JasonParkBridge\bridge.log" -Tail 60 -Encoding UTF8
+  ```
 
 ---
 
-## 6. 남은 단계 (저장소 푸시 후)
+## 6. 호환성 수정 요약 (v1.1)
 
-1. `realjasonpark-star/JasonPark-Bridge` 저장소 생성 후 소스 푸시 (아직 미푸시).
-2. `.github/workflows/build-bridge.yml`을 웹에서 1회 커밋 → Actions 빌드 확인.
-3. 빌드 아티팩트(`JasonPark_Bridge_Windows_x64.zip`)를 받아 실제 32비트 VST2 DLL로
-   DAW(VST3 호스트) 스캔·로드·오디오·에디터 동작 확인.
+- **치명적**: 래퍼가 번들의 `Contents\Resources\bridge.ini`가 아닌 `Resources\bridge.ini`를 찾아
+  **모든 브릿지에서 설정 로드가 실패**하던 경로 버그 수정 → 전 플러그인이 같은 이름/"bridge.ini missing"으로
+  표시되고 무음이 되던 원인.
+- **치명적**: 32비트/64비트 같은 VST2 DLL이 동일 FUID로 충돌하던 문제 → FUID에 아키텍처 포함(v2) +
+  빌더 배치 내 충돌 시 경로 솔트. 플랫 폴백 FUID는 폴더가 아닌 **파일 경로** 해시.
+- **Cubase 13+**: `CPluginFactory`의 `getClassInfo`/`getClassInfo2`가 Unicode 등록 시 `kResultFalse`를
+  반환하던 문제 → 자체 `IPluginFactory3` 구현으로 v1/v2/Unicode 모두 정상 응답.
+- **Cubase 13+**: `moduleinfo.json`을 더 이상 생성하지 않고, `initialize()`에서 헬퍼/DLL을 띄우지 않도록
+  **지연 로딩** (스캐너 타임아웃·블랙리스트 방지). 실제 로딩 후 파라미터 제목을 갱신하고
+  `restartComponent(kParamTitlesChanged|kParamValuesChanged)`로 호스트에 알림.
+- **정적 CRT `/MT`**: `VCRUNTIME140.dll`/`MSVCP140.dll` 누락으로 모듈 로드 실패하던 문제 제거.
+- **x64 인프로세스**: `LoadLibrary`/`VSTPluginMain`/`dispatcher`/`process`/`get/setParameter` 전부 SEH 격리,
+  `SetDllDirectoryW`로 DAW 전역 DLL 경로를 오염시키던 동작 제거(`LOAD_WITH_ALTERED_SEARCH_PATH`만 사용).
+- **MIDI(신스)**: 인프로세스 경로에서 `mInMidi` 벡터를 미리 `resize`해 두어 **모든 MIDI 이벤트가 버려지던**
+  버그 수정(`reserve`), `VstEvents` 이벤트 포인터 배열 오프셋(정렬 패딩 4바이트 누락) 수정 → x64/x86 모두 안전.
+- **에디터**: 인프로세스 x64에서 `WM_TIMER`/`effEditIdle` 주기 호출이 없어 UI가 멈추던 문제 수정(모니터 스레드,
+  25ms), `IPlugView::onKeyDown/onKeyUp` → `effEditKeyDown/Up` 전달, `canResize` 허용, 초기 에디터 크기 조회.
+- **오디오**: 4096샘플 초과 블록을 청크로 분할(이벤트/타임인포 오프셋 보정), 레거시 `process()` 폴백 시
+  출력 버퍼에 입력 프리필, `effStartProcess`/`effStopProcess` 호출, `effSetProcessPrecision` 순서 유지.
+- **audioMaster**: `GetTime` 마스크 필터링, `WantMidi`, `GetNumAutomatableParameters`,
+  `GetParameterQuantization`, `WillReplaceOrAccumulate`, `GetInput/OutputSpeakerArrangement`,
+  `GetDirectory`(ANSI), 미지원 opcode 1회 로깅.
+- **헬퍼**: `effSetParam` 인덱스 범위 확인, 프로브 콜백 `GetTime` 실반환(많은 VST2가 `effOpen` 중 역참조),
+  헬퍼에서 `effStartProcess/StopProcess` 호출, 부모 프로세스 핸들 열기 실패 시에도 실행(Job 객체로 정리),
+  MIDI 이벤트 포인터 배열 오프셋 수정.
+- **진단**: `%LOCALAPPDATA%\JasonParkBridge\bridge.log` 전면 기록.
+
+---
+
+## 7. Cubase 13+ 사용 팁
+
+- 이전 버전에서 이미 스캔했던 플러그인은 Cubase의 플러그인 블랙리스트에 남아 있을 수 있습니다.
+  **스튜디오 → 스튜디오 설정 → VST 플러그인 관리자 → 블랙리스트 다시 검사(Rescan / Reset Blacklist)** 후
+  플러그인 폴더를 다시 스캔하세요. 필요 시 Cubase 종료 상태에서
+  `%APPDATA%\Steinberg\Cubase <버전>\_VST3Plugins.xml`(또는 Plugins.xml)을 백업 후 삭제하면
+  스캔 캐시가 초기화됩니다.
+- 출력 폴더 안에 구버전 `<이름>.vst3\` 폴더가 남아 있다면 새 빌더로 다시 생성하거나 수동 삭제 후 재스캔하세요.
+- 로그에서 `config source=resource loaded=1`이 보이면 설정이 정상 인식된 것입니다.
 
 ## 라이선스
 

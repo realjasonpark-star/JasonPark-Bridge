@@ -278,6 +278,7 @@ bool parseBridgeIni(std::string_view text, BridgeConfig& out, std::string* error
         else if (key == "editor_height") { if (!parseIntField(cfg.editorHeight)) return false; }
         else if (key == "rt_timeout_ms") { if (!parseIntField(cfg.rtTimeoutMs)) return false; }
         else if (key == "ctrl_timeout_ms") { if (!parseIntField(cfg.ctrlTimeoutMs)) return false; }
+        else if (key == "helper_dir") cfg.helperDir = value;
         else {
             // Unknown keys are ignored for forward compatibility (do not fail).
         }
@@ -347,6 +348,7 @@ std::string serializeBridgeIni(const BridgeConfig& cfg) {
     s += "\r\n[timeouts]\r\n";
     num("rt_timeout_ms", cfg.rtTimeoutMs);
     num("ctrl_timeout_ms", cfg.ctrlTimeoutMs);
+    str("helper_dir", cfg.helperDir);
     return s;
 }
 

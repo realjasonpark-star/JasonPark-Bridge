@@ -43,8 +43,8 @@ std::string fileStem(const std::string& path) {
 Fuid16 hashFuid128(std::string_view text) {
     std::string lane1(text);
     std::string lane2(text);
-    lane1 += "\x1F" "JPB-FUID-v1/lane-A";
-    lane2 += "\x1F" "JPB-FUID-v1/lane-B";
+    lane1 += "\x1F" "JPB-FUID-v2/lane-A";
+    lane2 += "\x1F" "JPB-FUID-v2/lane-B";
 
     uint64_t h1 = splitmix64(fnv1a64(lane1, 0xCBF29CE484222325ULL));
     uint64_t h2 = splitmix64(fnv1a64(lane2, 0x84222325CBF29CE4ULL) ^ 0xA5A5A5A55A5A5A5AULL);
@@ -58,17 +58,25 @@ Fuid16 hashFuid128(std::string_view text) {
 }
 
 Fuid16 makePluginFuid(std::string_view name, std::string_view vendor, int32_t vst2UniqueId,
-                      std::string_view dllPath) {
-    std::string key = "JPB|plugin|v1|";
+                      std::string_view dllPath, std::string_view arch) {
+    std::string key = "JPB|plugin|v2|";
     key += name;
     key += "|";
     key += vendor;
     key += "|";
     key += hex32(static_cast<uint32_t>(vst2UniqueId));
+    key += "|";
+    key += arch;
     if (vst2UniqueId == 0) {
         key += "|";
         key += fileStem(std::string(dllPath));
     }
+    return hashFuid128(key);
+}
+
+Fuid16 makeFallbackFuid(std::string_view moduleFilePathUtf8) {
+    std::string key = "JPB|fallback|v2|";
+    key.append(moduleFilePathUtf8.data(), moduleFilePathUtf8.size());
     return hashFuid128(key);
 }
 

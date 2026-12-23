@@ -105,6 +105,35 @@ if (Test-Path 'README.md') { Copy-Item 'README.md' (Join-Path $stage 'README.md'
 
 Get-ChildItem -Path $stage | ForEach-Object { '{0,12}  {1}' -f $_.Length, $_.Name }
 
+# ---------------------------------------------------------------------------
+#  Verify static CRT (/MT): no VCRUNTIME140 / MSVCP140 dynamic imports
+# ---------------------------------------------------------------------------
+Write-Host '=== Verify static CRT (/MT) ==='
+$vid = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vsRoots = @()
+if (Test-Path $vid) {
+    $vsRoots = @(& $vid -all -products * -property installationPath)
+}
+$dumpbin = $null
+foreach ($root in $vsRoots) {
+    $cand = Get-ChildItem -Path (Join-Path $root 'VC\Tools\MSVC') -Recurse -Filter 'dumpbin.exe' -ErrorAction SilentlyContinue |
+             Where-Object { $_.FullName -match 'Hostx64\\x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+    if ($cand) { $dumpbin = $cand; break }
+}
+if ($dumpbin) {
+    foreach ($name in @('JasonParkBridge.vst3', 'JasonParkBridgeBuilder.exe', 'JasonParkBridgeProbe64.exe', 'JasonParkBridgeHelper32.exe')) {
+        $f = Join-Path $stage $name
+        if (-not (Test-Path $f)) { continue }
+        $deps = (& $dumpbin.FullName /nologo /dependents $f) -join "`n"
+        if ($deps -match 'VCRUNTIME|MSVCP\d|MSVCR\d') {
+            throw "$name still imports the dynamic CRT (expected /MT static runtime)"
+        }
+        Write-Host "  static CRT OK: $name"
+    }
+} else {
+    Write-Warning 'dumpbin.exe not found; skipped static CRT import check'
+}
+
 $zip = Join-Path 'dist' 'JasonPark_Bridge_Windows_x64.zip'
 if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal

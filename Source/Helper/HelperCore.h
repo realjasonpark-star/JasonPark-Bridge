@@ -29,6 +29,7 @@
 #include <objbase.h>
 
 #include "BridgeConfig.h"
+#include "BridgeLog.h"
 #include "BridgeProtocol.h"
 #include "Fuid.h"
 #include "JsonUtil.h"
@@ -49,6 +50,14 @@
 namespace jpb::helper {
 
 using namespace jpb::vst2;
+
+#if defined(JPB_HELPER_X64)
+#define JPB_HTAG "helper64"
+#else
+#define JPB_HTAG "helper32"
+#endif
+#define JPB_HLOG(...) ::jpb::logbridge::write(JPB_HTAG, __VA_ARGS__)
+#define JPB_HLOGW(...) ::jpb::logbridge::writeW(JPB_HTAG, __VA_ARGS__)
 
 // ---------------------------------------------------------------------------
 //  String conversion helpers
@@ -182,8 +191,7 @@ inline bool canDoSupported(const char* what) {
     if (!what) return false;
     static const char* kYes[] = {
         "sendVstEvents", "sendVstMidiEvent", "sendVstTimeInfo", "receiveVstEvents",
-        "receiveVstMidiEvent", "supplyIdle", "sizeWindow", "startStopProcess",
-        "shellCategory", "openFileSelector"
+        "receiveVstMidiEvent", "supplyIdle", "sizeWindow", "startStopProcess"
     };
     for (const char* s : kYes)
         if (std::strcmp(what, s) == 0) return true;
@@ -227,12 +235,61 @@ inline VstIntPtr JPB_VST_CALLBACK audioMasterProc(AEffect* effect, VstInt32 opco
             return effect ? static_cast<VstIntPtr>(effect->uniqueID) : 0;
         case audioMasterIdle:
             return 0;
+        case audioMasterWantMidi:
+            return 1;
+        case audioMasterGetNumAutomatableParameters:
+            return static_cast<VstIntPtr>(ctx->numParams);
+        case audioMasterGetParameterQuantization:
+            return 1;
+        case audioMasterWillReplaceOrAccumulate:
+            return 1;
         case audioMasterGetTime: {
+            // VST2: `value` is a bitmask of requested fields. Also note that
+            // TimeInfoSnapshot starts with the exact VstTimeInfo layout but is
+            // not guaranteed to be 8-byte aligned for a direct double access;
+            // copy it into a thread-local buffer first.
             const VstInt32 mask = static_cast<VstInt32>(value);
-            const VstTimeInfo* ti = reinterpret_cast<const VstTimeInfo*>(&s.time);
-            if ((ti->flags & mask) != 0) return reinterpret_cast<VstIntPtr>(ti);
-            // samplePos/sampleRate are always valid in VST 2.4
-            return reinterpret_cast<VstIntPtr>(ti);
+            const VstTimeInfo* src = reinterpret_cast<const VstTimeInfo*>(&s.time);
+            thread_local VstTimeInfo ti{};
+            ti = *src;
+            const VstInt32 valid = ti.flags;
+            if ((mask & kVstTempoValid) == 0 || (valid & kVstTempoValid) == 0) ti.tempo = 0.0;
+            if ((mask & kVstPpqPosValid) == 0 || (valid & kVstPpqPosValid) == 0) ti.ppqPos = 0.0;
+            if ((mask & kVstBarsValid) == 0 || (valid & kVstBarsValid) == 0) ti.barStartPos = 0.0;
+            if ((mask & kVstCyclePosValid) == 0 || (valid & kVstCyclePosValid) == 0) {
+                ti.cycleStartPos = 0.0;
+                ti.cycleEndPos = 0.0;
+            }
+            if ((mask & kVstTimeSigValid) == 0 || (valid & kVstTimeSigValid) == 0) {
+                ti.timeSigNumerator = 0;
+                ti.timeSigDenominator = 0;
+            }
+            if ((mask & kVstNanosValid) == 0 || (valid & kVstNanosValid) == 0) ti.nanoSeconds = 0.0;
+            if ((mask & kVstSmpteValid) == 0 || (valid & kVstSmpteValid) == 0) {
+                ti.smpteOffset = 0;
+                ti.smpteFrameRate = 0;
+            }
+            if ((mask & kVstClockValid) == 0 || (valid & kVstClockValid) == 0) ti.samplesToNextClock = 0;
+            ti.flags = valid & (mask | kVstTransportChanged | kVstTransportPlaying |
+                                kVstTransportRecording);
+            return reinterpret_cast<VstIntPtr>(&ti);
+        }
+        case audioMasterGetInputSpeakerArrangement:
+        case audioMasterGetOutputSpeakerArrangement: {
+            if (!ptr) return 0;
+            struct MinimalSpeakerArrangement {
+                VstInt32 type;
+                VstInt32 numChannels;
+                uint8_t speakers[8 * 24];
+            };
+            MinimalSpeakerArrangement* arr = static_cast<MinimalSpeakerArrangement*>(ptr);
+            const uint32_t ch = (opcode == audioMasterGetInputSpeakerArrangement)
+                                    ? load32(s.header.numInputs)
+                                    : load32(s.header.numOutputs);
+            arr->type = 0;
+            arr->numChannels = static_cast<VstInt32>(std::min<uint32_t>(ch, 8));
+            std::memset(arr->speakers, 0, sizeof(arr->speakers));
+            return 1;
         }
         case audioMasterProcessEvents: {
             if (!ptr) return 0;
@@ -332,8 +389,22 @@ inline VstIntPtr JPB_VST_CALLBACK audioMasterProc(AEffect* effect, VstInt32 opco
             return 0;
         case audioMasterNeedIdle:
             return 1;
-        default:
+        case audioMasterSetTime:
+        case audioMasterTempoAt:
+        case audioMasterSetOutputSampleRate:
+        case audioMasterSetIcon:
+        case audioMasterGetPreviousPlug:
+        case audioMasterGetNextPlug:
             return 0;
+        default: {
+            static std::atomic<uint64_t> logged{0};
+            const uint64_t bit = (opcode >= 0 && opcode < 64) ? (1ULL << opcode) : 0ULL;
+            if (bit == 0 || (logged.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0) {
+                JPB_HLOG("unsupported audioMaster opcode=%d index=%d", static_cast<int>(opcode),
+                         static_cast<int>(index));
+            }
+            return 0;
+        }
     }
 }
 
@@ -428,15 +499,19 @@ inline bool loadPlugin(HelperContext& ctx, std::string& err, bool& crash) {
     std::wstring dir = directoryOf(ctx.dllPath);
     ctx.dllDirAnsi = wideToAnsi(dir);
     SetDllDirectoryW(dir.c_str());
+    JPB_HLOGW(L"loadPlugin dll=%ls", ctx.dllPath.c_str());
 
     HMODULE mod = sehLoadLibraryW(ctx.dllPath.c_str(), code);
     if (code != 0) {
         crash = true;
         err = formatSeh(code);
+        JPB_HLOG("LoadLibrary crashed: %s", err.c_str());
         return false;
     }
     if (!mod) {
-        err = "LoadLibrary failed (error " + std::to_string(GetLastError()) + ")";
+        const DWORD gle = GetLastError();
+        err = "LoadLibrary failed (error " + std::to_string(gle) + ")";
+        JPB_HLOG("LoadLibrary failed err=%lu", static_cast<unsigned long>(gle));
         return false;
     }
     ctx.pluginModule = mod;
@@ -445,6 +520,7 @@ inline bool loadPlugin(HelperContext& ctx, std::string& err, bool& crash) {
     if (!procRaw) procRaw = GetProcAddress(mod, "main");
     if (!procRaw) {
         err = "VSTPluginMain / main export not found";
+        JPB_HLOG("%s", err.c_str());
         return false;
     }
     VstPluginMainProc proc = nullptr;
@@ -456,14 +532,17 @@ inline bool loadPlugin(HelperContext& ctx, std::string& err, bool& crash) {
     if (code != 0) {
         crash = true;
         err = formatSeh(code);
+        JPB_HLOG("VSTPluginMain crashed: %s", err.c_str());
         return false;
     }
     if (!eff || eff->magic != kEffectMagic) {
         err = "VSTPluginMain returned an invalid AEffect";
+        JPB_HLOG("%s", err.c_str());
         return false;
     }
     if (!eff->dispatcher) {
         err = "AEffect::dispatcher is null";
+        JPB_HLOG("%s", err.c_str());
         return false;
     }
     ctx.effect = eff;
@@ -510,6 +589,7 @@ inline bool loadPlugin(HelperContext& ctx, std::string& err, bool& crash) {
     int64_t vendorVersion = 0, category = 0, tailSize = 0, vstVersion = 0;
     vendorVersion = sehDispatchRet(e, effGetVendorVersion, 0, 0, nullptr, 0.0f, code);
     if (code == 0) category = sehDispatchRet(e, effGetPlugCategory, 0, 0, nullptr, 0.0f, code);
+    if (category == kPlugCategSynth) ctx.isSynth = true;
     if (code == 0) tailSize = sehDispatchRet(e, effGetTailSize, 0, 0, nullptr, 0.0f, code);
     if (code == 0) vstVersion = sehDispatchRet(e, effGetVstVersion, 0, 0, nullptr, 0.0f, code);
     if (code == 0)
@@ -777,7 +857,7 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
                 evs->numEvents = static_cast<VstInt32>(eventCount);
                 evs->reserved = 0;
                 VstEvent** ptrArr = reinterpret_cast<VstEvent**>(sc.vstEventsBuf +
-                                                                 sizeof(VstInt32) + sizeof(VstIntPtr));
+                                                                 offsetof(VstEvents, events));
                 for (uint32_t i = 0; i < eventCount; ++i) ptrArr[i] = sc.midiPtrs[i];
                 e->dispatcher(e, effProcessEvents, 0, 0, evs, 0.0f);
             }
@@ -786,7 +866,11 @@ inline DWORD WINAPI audioThreadProc(LPVOID param) {
             } else if (e->processReplacing) {
                 e->processReplacing(e, sc.inF, sc.outF, static_cast<VstInt32>(n));
             } else if (e->process) {
-                for (uint32_t ch = 0; ch < outs; ++ch)
+                // Legacy accumulating process(): output must start with input.
+                const uint32_t copyCh = std::min<uint32_t>(std::min<uint32_t>(ins, outs), kMaxChannels);
+                for (uint32_t ch = 0; ch < copyCh; ++ch)
+                    std::memcpy(sc.outF[ch], sc.inF[ch], sizeof(float) * n);
+                for (uint32_t ch = copyCh; ch < outs; ++ch)
                     std::memset(sc.outF[ch], 0, sizeof(float) * n);
                 e->process(e, sc.inF, sc.outF, static_cast<VstInt32>(n));
             } else {
@@ -1087,7 +1171,13 @@ inline void serviceControlRequest(HelperContext& ctx) {
                     break;
                 }
                 case CallKind::kMainsChanged:
-                    e->dispatcher(e, effMainsChanged, 0, static_cast<VstIntPtr>(value), nullptr, 0.0f);
+                    if (value != 0) {
+                        e->dispatcher(e, effMainsChanged, 0, 1, nullptr, 0.0f);
+                        e->dispatcher(e, effStartProcess, 0, 0, nullptr, 0.0f);
+                    } else {
+                        e->dispatcher(e, effStopProcess, 0, 0, nullptr, 0.0f);
+                        e->dispatcher(e, effMainsChanged, 0, 0, nullptr, 0.0f);
+                    }
                     result = 1;
                     break;
                 case CallKind::kGetChunk: {
@@ -1221,7 +1311,7 @@ inline void serviceControlRequest(HelperContext& ctx) {
                     break;
                 }
                 case CallKind::kSetParam: {
-                    if (index >= 0 && static_cast<uint32_t>(index) < kMaxParams) {
+                    if (index >= 0 && static_cast<uint32_t>(index) < ctx.numParams) {
                         const float v = clamp01(opt);
                         e->setParameter(e, index, v);
                         s.params.values[index] = v;
@@ -1350,6 +1440,12 @@ inline void serviceControlRequest(HelperContext& ctx) {
                     result = (sent && ok) ? 1 : 0;
                     break;
                 }
+                case CallKind::kEditKeyDown:
+                case CallKind::kEditKeyUp: {
+                    const VstInt32 op = (ck == CallKind::kEditKeyDown) ? effEditKeyDown : effEditKeyUp;
+                    result = e->dispatcher(e, op, index, static_cast<VstIntPtr>(value), nullptr, opt);
+                    break;
+                }
                 case CallKind::kSetBypass:
                     e->dispatcher(e, effSetBypass, 0, static_cast<VstIntPtr>(value), nullptr, 0.0f);
                     result = 1;
@@ -1453,20 +1549,55 @@ struct ProbeResult {
 
 static std::string g_probeDirAnsi;
 
+inline VstTimeInfo& probeTimeInfo() {
+    static VstTimeInfo ti = [] {
+        VstTimeInfo t{};
+        t.samplePos = 0.0;
+        t.sampleRate = 48000.0;
+        t.nanoSeconds = 0.0;
+        t.ppqPos = 0.0;
+        t.tempo = 120.0;
+        t.barStartPos = 0.0;
+        t.timeSigNumerator = 4;
+        t.timeSigDenominator = 4;
+        t.flags = kVstTempoValid | kVstPpqPosValid | kVstBarsValid | kVstTimeSigValid |
+                  kVstNanosValid;
+        return t;
+    }();
+    return ti;
+}
+
 inline VstIntPtr JPB_VST_CALLBACK probeAudioMaster(AEffect* effect, VstInt32 opcode, VstInt32 index,
                                                     VstIntPtr value, void* ptr, float opt) {
-    (void)effect;
     (void)index;
     (void)value;
     (void)opt;
     switch (opcode) {
         case audioMasterVersion: return 2400;
         case audioMasterIdle: return 0;
-        case audioMasterGetTime: return 0;
+        // Returning 0 here crashes many VST2 plug-ins that dereference the
+        // time-info pointer during effOpen. Provide a real static snapshot.
+        case audioMasterGetTime: return reinterpret_cast<VstIntPtr>(&probeTimeInfo());
         case audioMasterGetSampleRate: return 48000;
         case audioMasterGetBlockSize: return 1024;
+        case audioMasterGetInputLatency:
+        case audioMasterGetOutputLatency: return 0;
         case audioMasterGetCurrentProcessLevel: return kVstProcessLevelRealtime;
+        case audioMasterGetAutomationState: return 1;
         case audioMasterGetLanguage: return kVstLangEnglish;
+        case audioMasterWantMidi: return 1;
+        case audioMasterProcessEvents: return 1;
+        case audioMasterIOChanged: return 1;
+        case audioMasterSizeWindow: return 1;
+        case audioMasterUpdateDisplay: return 0;
+        case audioMasterBeginEdit:
+        case audioMasterEndEdit: return 0;
+        case audioMasterPinConnected: return 0;
+        case audioMasterNeedIdle: return 1;
+        case audioMasterGetNumAutomatableParameters:
+            return effect ? effect->numParams : 0;
+        case audioMasterGetParameterQuantization: return 1;
+        case audioMasterWillReplaceOrAccumulate: return 1;
         case audioMasterGetVendorString:
             if (ptr) copyCstr(static_cast<char*>(ptr), 64, "JasonPark Bridge Probe");
             return 1;
@@ -1478,6 +1609,8 @@ inline VstIntPtr JPB_VST_CALLBACK probeAudioMaster(AEffect* effect, VstInt32 opc
             return canDoSupported(static_cast<const char*>(ptr)) ? 1 : 0;
         case audioMasterGetDirectory:
             return reinterpret_cast<VstIntPtr>(g_probeDirAnsi.c_str());
+        case audioMasterCurrentId:
+            return effect ? static_cast<VstIntPtr>(effect->uniqueID) : 0;
         default: return 0;
     }
 }
@@ -1758,8 +1891,11 @@ inline int runHelperMode(const Args& args) {
     // Parent watchdog handle: when the DAW dies this handle becomes signaled.
     ctx.parentProcess = OpenProcess(SYNCHRONIZE, FALSE, args.parentPid);
     if (!ctx.parentProcess && args.parentPid != 0) {
-        // Parent already gone -> do not start an orphan helper.
-        return 2;
+        // Access denied (e.g. protected / elevated host) must not prevent the
+        // helper from working: the wrapper's Job object (KILL_ON_JOB_CLOSE)
+        // still guarantees the helper dies with the DAW process.
+        JPB_HLOG("OpenProcess(parent %u) failed err=%lu; continuing without watchdog",
+                 args.parentPid, static_cast<unsigned long>(GetLastError()));
     }
 
     ctx.stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1789,12 +1925,18 @@ inline int runHelperMode(const Args& args) {
             fetchOr32(s.header.status, kStCrashed | kStError, std::memory_order_acq_rel);
         }
         fetchOr32(s.header.status, kStError, std::memory_order_acq_rel);
+        JPB_HLOG("plugin load failed: %s", msg.c_str());
         store32(s.header.state, kStateFailed, std::memory_order_release);
         ctx.pluginDead.store(true, std::memory_order_release);
         if (ctx.ackEvent) SetEvent(ctx.ackEvent);  // wake host waiting for init
     } else {
         store32(s.header.state, kStateReady, std::memory_order_release);
         if (ctx.ackEvent) SetEvent(ctx.ackEvent);
+        JPB_HLOG("plugin ready: params=%u programs=%u in=%u out=%u synth=%d editor=%d", ctx.numParams,
+                 static_cast<uint32_t>(std::max(0, ctx.effect ? ctx.effect->numPrograms : 0)),
+                 static_cast<uint32_t>(std::max(0, ctx.effect ? ctx.effect->numInputs : 0)),
+                 static_cast<uint32_t>(std::max(0, ctx.effect ? ctx.effect->numOutputs : 0)),
+                 ctx.isSynth ? 1 : 0, ctx.hasEditor ? 1 : 0);
         ctx.audioThread = CreateThread(nullptr, 0, audioThreadProc, &ctx, 0, nullptr);
     }
 

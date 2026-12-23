@@ -40,6 +40,11 @@ struct BridgeConfig {
     int editorHeight = 0;
     int rtTimeoutMs = 250;
     int ctrlTimeoutMs = 5000;
+
+    // Folder that contains JasonParkBridgeHelper32.exe / Helper64.exe (the
+    // Builder's install directory). Used as a fallback when the helper is not
+    // placed next to the bridged .vst3 file.
+    std::string helperDir;
 };
 
 // Parses bridge.ini text. Accepts an optional UTF-8 BOM, LF or CRLF line ends,

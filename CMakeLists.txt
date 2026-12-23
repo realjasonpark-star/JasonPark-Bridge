@@ -22,6 +22,15 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Static CRT (/MT): the .vst3 module is loaded by DAWs and their vst3scanner
+# process, and Helper32.exe is spawned from the DAW. With the default /MD a
+# missing VCRUNTIME140.dll / MSVCP140.dll makes LoadLibrary fail silently and
+# the plug-in never appears in the host's list. Linking the CRT statically
+# removes that entire failure mode.
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "" FORCE)
+endif()
+
 option(JASONPARK_BUILD_TESTS "Build JasonPark Bridge unit tests" ON)
 
 if(NOT WIN32)
@@ -41,6 +50,7 @@ set(JPB_COMMON_SOURCES
 
 set(JPB_COMMON_HEADERS
     Source/BridgeConfig.h
+    Source/BridgeLog.h
     Source/BridgeProtocol.h
     Source/Fuid.h
     Source/JsonUtil.h

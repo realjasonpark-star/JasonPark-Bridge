@@ -188,7 +188,8 @@ static bool configsEqual(const BridgeConfig& a, const BridgeConfig& b) {
            a.isSynth == b.isSynth && a.hasEditor == b.hasEditor &&
            a.initialDelay == b.initialDelay && a.tailSize == b.tailSize &&
            a.editorWidth == b.editorWidth && a.editorHeight == b.editorHeight &&
-           a.rtTimeoutMs == b.rtTimeoutMs && a.ctrlTimeoutMs == b.ctrlTimeoutMs;
+           a.rtTimeoutMs == b.rtTimeoutMs && a.ctrlTimeoutMs == b.ctrlTimeoutMs &&
+           a.helperDir == b.helperDir;
 }
 
 static void testBridgeIni() {
@@ -220,6 +221,7 @@ static void testBridgeIni() {
     cfg.editorHeight = 480;
     cfg.rtTimeoutMs = 300;
     cfg.ctrlTimeoutMs = 7000;
+    cfg.helperDir = "C:\\Users\\박재선\\Downloads\\JasonPark_Bridge_Windows_x64";
 
     const std::string ini = serializeBridgeIni(cfg);
     CHECK(ini.find("dll_path = \"") != std::string::npos);
@@ -234,6 +236,7 @@ static void testBridgeIni() {
     CHECK_EQ(back.name, cfg.name);
     CHECK_EQ(back.dllPath, cfg.dllPath);
     CHECK_EQ(back.uid, std::string("0123456789ABCDEF0123456789ABCDEF"));
+    CHECK_EQ(back.helperDir, cfg.helperDir);
 
     // UTF-8 BOM + CRLF + comments + unquoted path with spaces
     const std::string bomIni =
@@ -314,6 +317,21 @@ static void testFuidAndModuleInfo() {
     CHECK(e != g);
     CHECK(!a.isZero());
 
+    // 32-bit and 64-bit builds of the same DLL must not collide (Cubase hides
+    // duplicate class IDs).
+    Fuid16 a32 = makePluginFuid("Vintage EQ", "JasonPark Audio", 0x12345678, "C:\\a\\eq.dll", "x86");
+    Fuid16 a64 = makePluginFuid("Vintage EQ", "JasonPark Audio", 0x12345678, "C:\\a\\eq.dll", "x64");
+    CHECK(a32 != a64);
+    CHECK(a32 == makePluginFuid("Vintage EQ", "JasonPark Audio", 0x12345678, "D:\\moved\\eq.dll", "x86"));
+    CHECK(a32 != a);
+
+    // Flat-layout fallback IDs: same folder, different module file -> distinct.
+    Fuid16 fb1 = makeFallbackFuid("C:\\Out\\A.vst3");
+    Fuid16 fb2 = makeFallbackFuid("C:\\Out\\B.vst3");
+    CHECK(fb1 != fb2);
+    CHECK(fb1 == makeFallbackFuid("C:\\Out\\A.vst3"));
+    CHECK(!fb1.isZero());
+
     Fuid16 ctrl = makeDerivedFuid(a, "controller");
     CHECK(ctrl != a);
     CHECK(ctrl == makeDerivedFuid(a, "controller"));
@@ -336,7 +354,8 @@ static void testFuidAndModuleInfo() {
     bool unique = true;
     for (int i = 0; i < 20000; ++i) {
         Fuid16 id = makePluginFuid("Plug" + std::to_string(i), "Vendor" + std::to_string(i % 17),
-                                   static_cast<int32_t>(i * 2654435761u), "x.dll");
+                                   static_cast<int32_t>(i * 2654435761u), "x.dll",
+                                   (i & 1) ? "x64" : "x86");
         for (const Fuid16& prev : ids) {
             if (prev == id) { unique = false; break; }
         }

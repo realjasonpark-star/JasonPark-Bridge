@@ -2,11 +2,11 @@
 //  JasonPark Bridge - Builder/BridgeBuilder.cpp
 //  Windows x64 GUI utility: scans VST2 .dll files, probes metadata in a
 //  separate helper process (PE pre-filter -> isolated --probe), then creates
-//  ready-to-use VST3 bundles:
-//      <Out>\<Name>.vst3\Contents\x86_64-win\<Name>.vst3
-//      <Out>\<Name>.vst3\Contents\x86_64-win\JasonParkBridgeHelper32.exe
-//      <Out>\<Name>.vst3\Contents\Resources\bridge.ini
-//      <Out>\<Name>.vst3\Contents\Resources\moduleinfo.json
+//  flat single-file VST3 modules directly in the chosen output folder:
+//      <Out>\<Name>.vst3                 (wrapper PE + embedded RCDATA config)
+//      <Out>\JasonParkBridgeHelper32.exe  (shared by all x86 bridges, once)
+//      <Out>\JasonParkBridgeHelper64.exe  (only when 64-bit sandbox is used)
+//  No per-plugin subfolders and no moduleinfo.json are produced.
 //
 //  UI look: antique bronze / champagne gold "JasonPark" family (same palette
 //  and 1:1 geometry as BuilderLayout.h and the preview renderer).
@@ -304,7 +304,7 @@ static void updateFooterSummary() {
                       sel, total);
         g_app.progress = 1.0f;
     } else {
-        std::snprintf(buf, sizeof(buf), "선택 %d / 전체 %d  ·  [BRIDGE 생성]을 눌러 VST3 번들을 만듭니다", sel,
+        std::snprintf(buf, sizeof(buf), "선택 %d / 전체 %d  ·  [BRIDGE 생성]을 눌러 출력 폴더에 .vst3 파일을 만듭니다", sel,
                       total);
     }
     g_app.footerInfo = buf;
@@ -839,7 +839,13 @@ static void scanWorker(std::vector<std::wstring> files) {
         }
 
         PluginEntry entry;
-        entry.dllPath = file;
+        {
+            // Store an absolute path: the wrapper reads dll_path from the
+            // embedded config at load time, possibly with a different cwd.
+            wchar_t full[MAX_PATH * 4]{};
+            const DWORD fn = GetFullPathNameW(file.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
+            entry.dllPath = (fn > 0 && fn < std::size(full)) ? std::wstring(full) : file;
+        }
         entry.arch = pe.arch == PeArch::X64 ? "x64" : "x86";
         entry.name = wideToUtf8(filenameOf(file));
 
@@ -878,7 +884,8 @@ static void scanWorker(std::vector<std::wstring> files) {
             entry.status = kEntryReady;
             entry.statusText = "준비됨";
             entry.checked = true;
-            entry.uid = fuidToHex(makePluginFuid(entry.name, entry.vendor, entry.uniqueID, wideToUtf8(file)));
+            entry.uid = fuidToHex(makePluginFuid(entry.name, entry.vendor, entry.uniqueID,
+                                                 wideToUtf8(entry.dllPath), entry.arch));
         }
 
         {
@@ -977,6 +984,49 @@ static std::string versionStringFromInt(int32_t v) {
     return buf;
 }
 
+// Recursive directory removal (only used for old v1 bundle folders that
+// belong to this Builder: <Out>\<Name>.vst3 directories).
+static bool removeTree(const std::wstring& path) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((path + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring child = path + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!removeTree(child)) {
+                    FindClose(h);
+                    return false;
+                }
+            } else {
+                SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (!DeleteFileW(child.c_str())) {
+                    FindClose(h);
+                    return false;
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return RemoveDirectoryW(path.c_str()) != 0;
+}
+
+// Embeds the bridge config into the copied .vst3 PE image as an RCDATA
+// resource named "JPB_CONFIG" (read back by the wrapper via FindResourceW on
+// its own HMODULE).
+static bool embedConfigResource(const std::wstring& exePath, const std::string& text) {
+    if (text.empty() || text.size() > 0xFFFF) return false;
+    HANDLE h = BeginUpdateResourceW(exePath.c_str(), FALSE);
+    if (!h) return false;
+    const BOOL updated = UpdateResourceW(h, RT_RCDATA, L"JPB_CONFIG",
+                                         MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL),
+                                         const_cast<char*>(text.data()),
+                                         static_cast<DWORD>(text.size()));
+    const BOOL ended = EndUpdateResourceW(h, updated ? FALSE : TRUE);
+    return updated != FALSE && ended != FALSE;
+}
+
 static void buildSelected() {
     AppState& a = g_app;
     if (a.scanning) return;
@@ -1007,7 +1057,30 @@ static void buildSelected() {
                                      ? a.exeDir + L"\\JasonParkBridgeProbe64.exe"
                                      : a.exeDir + L"\\JasonParkBridgeHelper64.exe";
 
+    // The helper executable(s) are shared by every bridged .vst3 in the same
+    // flat output folder: copy them once beside the .vst3 files.
+    bool needHelper32 = false, needHelper64 = false;
+    for (const PluginEntry& e : a.entries) {
+        if (!e.checked) continue;
+        if (e.arch == "x64") {
+            if (a.sandboxX64) needHelper64 = true;
+        } else {
+            needHelper32 = true;
+        }
+    }
+    if (needHelper32 && fileExistsW(helper32)) {
+        const std::wstring dst = outDir + L"\\JasonParkBridgeHelper32.exe";
+        if (!CopyFileW(helper32.c_str(), dst.c_str(), FALSE)) {
+            logLine("[경고] Helper32 복사 실패 (실행 중이면 종료 후 다시 생성하세요): err " +
+                    std::to_string(GetLastError()));
+        }
+    }
+    if (needHelper64 && fileExistsW(probe64)) {
+        CopyFileW(probe64.c_str(), (outDir + L"\\JasonParkBridgeHelper64.exe").c_str(), FALSE);
+    }
+
     std::set<std::wstring> usedNames;
+    std::set<std::string> usedUids;
     int built = 0, failed = 0, selected = 0;
     for (PluginEntry& e : a.entries) {
         if (!e.checked) continue;
@@ -1027,28 +1100,38 @@ static void buildSelected() {
         }
         usedNames.insert(lowerKey);
 
-        const std::wstring bundleRoot = outDir + L"\\" + safeName + L".vst3";
-        const std::wstring binDir = bundleRoot + L"\\Contents\\x86_64-win";
-        const std::wstring resDir = bundleRoot + L"\\Contents\\Resources";
-        if (!ensureDirectory(binDir) || !ensureDirectory(resDir)) {
-            ++failed;
-            e.status = kEntryError;
-            e.statusText = "오류 · 폴더 생성 실패";
-            logLine("[오류] " + wideToUtf8(safeName) + " · 폴더 생성 실패");
-            continue;
+        // Flat single-file output: <Out>\<Name>.vst3 (no subfolders).
+        const std::wstring outFile = outDir + L"\\" + safeName + L".vst3";
+
+        // If a v1 bundle folder with the same name exists, remove our old
+        // bundle so the flat file can take its place.
+        const DWORD attr = GetFileAttributesW(outFile.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            const std::wstring oldBin = outFile + L"\\Contents\\x86_64-win";
+            std::wstring oldBinFile = oldBin + L"\\" + safeName + L".vst3";
+            if (!fileExistsW(oldBinFile)) {
+                ++failed;
+                e.status = kEntryError;
+                e.statusText = "오류 · 같은 이름의 폴더 존재";
+                logLine("[오류] " + wideToUtf8(safeName) + ".vst3 폴더가 이미 있어 덮어쓸 수 없습니다.");
+                continue;
+            }
+            if (!removeTree(outFile)) {
+                ++failed;
+                e.status = kEntryError;
+                e.statusText = "오류 · 기존 번들 삭제 실패";
+                logLine("[오류] " + wideToUtf8(safeName) + " · 기존 v1 번들 폴더 삭제 실패");
+                continue;
+            }
         }
-        if (!CopyFileW(tpl.c_str(), (binDir + L"\\" + safeName + L".vst3").c_str(), FALSE)) {
+
+        if (!CopyFileW(tpl.c_str(), outFile.c_str(), FALSE)) {
             ++failed;
             e.status = kEntryError;
             e.statusText = "오류 · 복사 실패";
-            logLine("[오류] " + wideToUtf8(safeName) + " · 템플릿 복사 실패");
+            logLine("[오류] " + wideToUtf8(safeName) + " · 템플릿 복사 실패 (err " +
+                    std::to_string(GetLastError()) + ")");
             continue;
-        }
-        if (fileExistsW(helper32)) {
-            CopyFileW(helper32.c_str(), (binDir + L"\\JasonParkBridgeHelper32.exe").c_str(), FALSE);
-        }
-        if (a.sandboxX64 && fileExistsW(probe64)) {
-            CopyFileW(probe64.c_str(), (binDir + L"\\JasonParkBridgeHelper64.exe").c_str(), FALSE);
         }
 
         BridgeConfig cfg;
@@ -1057,15 +1140,22 @@ static void buildSelected() {
         cfg.name = wideToUtf8(safeName);
         cfg.vendor = e.vendor;
         cfg.uid = e.uid;
+        // Guarantee a unique 16-byte class ID across this batch: Cubase hides
+        // plug-ins that share a CID.
+        if (cfg.uid.empty() || usedUids.count(cfg.uid)) {
+            const std::string salted = "JPB|dup|" + cfg.uid + "|" + wideToUtf8(e.dllPath) + "|" + e.arch;
+            cfg.uid = fuidToHex(hashFuid128(salted));
+        }
+        usedUids.insert(cfg.uid);
         cfg.category = e.category.empty() ? (e.isSynth ? "Instrument|Synth" : "Fx") : e.category;
-        cfg.inputs = e.numInputs;
-        cfg.outputs = e.numOutputs;
+        cfg.inputs = std::clamp(e.numInputs, 0, 8);
+        cfg.outputs = std::clamp(e.numOutputs, 0, 8);
         cfg.doublePrecision = e.canDouble;
         cfg.sandboxX64 = a.sandboxX64 && e.arch == "x64";
         cfg.version = versionStringFromInt(e.version);
         cfg.product = e.product;
         cfg.vst2UniqueId = e.uniqueID;
-        cfg.numParams = e.numParams;
+        cfg.numParams = std::clamp(e.numParams, 0, static_cast<int>(kMaxParams));
         cfg.numPrograms = e.numPrograms;
         cfg.vst2Flags = e.flags;
         cfg.vendorVersion = e.vendorVersion;
@@ -1074,28 +1164,23 @@ static void buildSelected() {
         cfg.hasEditor = e.hasEditor;
         cfg.initialDelay = e.initialDelay;
         cfg.tailSize = e.tailSize;
+        cfg.helperDir = wideToUtf8(a.exeDir);
 
         const std::string ini = serializeBridgeIni(cfg);
-        if (!writeFileAll(resDir + L"\\bridge.ini", ini.data(), ini.size())) {
-            ++failed;
-            e.status = kEntryError;
-            e.statusText = "오류 · bridge.ini 쓰기 실패";
-            logLine("[오류] " + wideToUtf8(safeName) + " · bridge.ini 쓰기 실패");
-            continue;
-        }
-        ModuleInfoData mi;
-        mi.name = cfg.name;
-        mi.version = cfg.version;
-        mi.vendor = cfg.vendor;
-        mi.componentCid = cfg.uid;
-        mi.subCategories = cfg.category;
-        const std::string modJson = buildModuleInfoJson(mi);
-        if (!writeFileAll(resDir + L"\\moduleinfo.json", modJson.data(), modJson.size())) {
-            ++failed;
-            e.status = kEntryError;
-            e.statusText = "오류 · moduleinfo.json 쓰기 실패";
-            logLine("[오류] " + wideToUtf8(safeName) + " · moduleinfo.json 쓰기 실패");
-            continue;
+        bool embedded = embedConfigResource(outFile, ini);
+        if (!embedded) {
+            // PE resource update can fail (e.g. file locked / unusual PE).
+            // Fall back to a sidecar ini in the same flat folder.
+            const std::wstring sidecar = outDir + L"\\" + safeName + L".bridge.ini";
+            if (!writeFileAll(sidecar, ini.data(), ini.size())) {
+                ++failed;
+                e.status = kEntryError;
+                e.statusText = "오류 · 설정 기록 실패";
+                logLine("[오류] " + wideToUtf8(safeName) + " · 설정 임베드/사이드카 모두 실패");
+                continue;
+            }
+            logLine("[경고] " + wideToUtf8(safeName) + " · RCDATA 임베드 실패 -> " + wideToUtf8(safeName) +
+                    ".bridge.ini 사이드카로 기록");
         }
         ++built;
         e.built = true;

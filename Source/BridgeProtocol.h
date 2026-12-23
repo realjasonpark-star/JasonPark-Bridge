@@ -119,7 +119,9 @@ enum class CallKind : uint32_t {
     kRawDispatcher = 36,
     kShutdown = 37,
     kQueryStatus = 38,
-    kSetProgramNameByPtr = 39
+    kSetProgramNameByPtr = 39,
+    kEditKeyDown = 40,   // index = char16, value = virtual key, opt = modifiers
+    kEditKeyUp = 41
 };
 
 enum CallState : uint32_t {

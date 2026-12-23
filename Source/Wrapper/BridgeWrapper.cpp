@@ -32,6 +32,7 @@
 #include "public.sdk/source/vst/vstparameters.h"
 
 #include "BridgeConfig.h"
+#include "BridgeLog.h"
 #include "BridgeProtocol.h"
 #include "Fuid.h"
 #include "SehGuard.h"
@@ -49,12 +50,16 @@
 #include <unordered_map>
 #include <vector>
 
+#define JPB_LOG(tag, ...) ::jpb::logbridge::write(tag, __VA_ARGS__)
+#define JPB_LOGW(tag, ...) ::jpb::logbridge::writeW(tag, __VA_ARGS__)
+
 namespace jpb::wrapper {
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 using jpb::vst2::AEffect;
 using jpb::vst2::VstPluginMainProc;
+using jpb::vst2::audioMasterCallback;
 using jpb::vst2::VstTimeInfo;
 using jpb::vst2::VstMidiEvent;
 using jpb::vst2::VstEvents;
@@ -132,6 +137,14 @@ static std::wstring dirnameOf(const std::wstring& path) {
     return (pos == std::wstring::npos) ? std::wstring(L".") : path.substr(0, pos);
 }
 
+static std::wstring fileStemOf(const std::wstring& path) {
+    std::size_t slash = path.find_last_of(L"\\/");
+    std::wstring name = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+    std::size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) name.erase(dot);
+    return name;
+}
+
 static bool fileExists(const std::wstring& path) {
     DWORD a = GetFileAttributesW(path.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
@@ -158,19 +171,43 @@ static bool readFileBytes(const std::wstring& path, std::string& out) {
 }
 
 // ---------------------------------------------------------------------------
-//  Module configuration (bridge.ini beside the bundle)
+//  Module configuration
+//
+//  Flat layout (v2): <Output>\<PlugIn>.vst3 is a single PE file that carries
+//  the config as an RCDATA resource named "JPB_CONFIG".
+//  Fallbacks kept for compatibility:
+//    <dir>\<stem>.bridge.ini          (sidecar written when resource embed failed)
+//    <dir>\bridge.ini
+//    <bundle>\Contents\Resources\bridge.ini   (legacy v1 bundle)
+//    <bundle>\Resources\bridge.ini            (early v1 lookup path)
 // ---------------------------------------------------------------------------
 struct ModuleConfig {
     bool loaded = false;
     BridgeConfig cfg;
+    std::wstring moduleFile;
     std::wstring moduleDir;
     std::wstring bundleRoot;
-    std::wstring iniPath;
+    std::wstring configPath;
+    const char* configSource = "none";  // "resource" / "ini" / "none"
     Fuid16 uid;
 };
 
 static ModuleConfig g_module;
 static std::once_flag g_moduleOnce;
+
+static bool readSelfConfigResource(HMODULE self, const wchar_t* resName, const wchar_t* resType,
+                                   std::string& out) {
+    HRSRC res = FindResourceW(self, resName, resType);
+    if (!res) return false;
+    DWORD size = SizeofResource(self, res);
+    if (size == 0 || size > (4u << 20)) return false;
+    HGLOBAL h = LoadResource(self, res);
+    if (!h) return false;
+    const void* p = LockResource(h);
+    if (!p) return false;
+    out.assign(static_cast<const char*>(p), size);
+    return true;
+}
 
 static void ensureModuleConfig() {
     std::call_once(g_moduleOnce, [] {
@@ -180,41 +217,80 @@ static void ensureModuleConfig() {
                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(&ensureModuleConfig), &self);
         wchar_t buf[MAX_PATH * 4]{};
-        DWORD n = GetModuleFileNameW(self, buf, static_cast<DWORD>(std::size(buf)));
-        std::wstring moduleFile(buf, n);
-        m.moduleDir = dirnameOf(moduleFile);
+        DWORD n = self ? GetModuleFileNameW(self, buf, static_cast<DWORD>(std::size(buf))) : 0;
+        m.moduleFile.assign(buf, n);
+        m.moduleDir = dirnameOf(m.moduleFile);
         // <Name>.vst3/Contents/x86_64-win/Binary.vst3 -> bundle root is two levels up
         m.bundleRoot = dirnameOf(dirnameOf(m.moduleDir));
 
-        const std::wstring candidates[] = {
-            dirnameOf(dirnameOf(m.moduleDir)) + L"\\Resources\\bridge.ini",  // bundle Resources
-            m.moduleDir + L"\\bridge.ini",
-            dirnameOf(dirnameOf(dirnameOf(m.moduleDir))) + L"\\bridge.ini",
-        };
         std::string text;
+        std::string err;
         bool found = false;
-        for (const std::wstring& c : candidates) {
-            if (readFileBytes(c, text)) {
-                m.iniPath = c;
-                found = true;
-                break;
+
+        // 1) Embedded RCDATA resource (flat single-file layout)
+        if (self && readSelfConfigResource(self, L"JPB_CONFIG", RT_RCDATA, text)) {
+            m.configSource = "resource";
+            m.configPath = L"(embedded RCDATA JPB_CONFIG)";
+            found = true;
+        }
+
+        // 2) Adjacent sidecar / legacy bundle ini
+        if (!found) {
+            const std::wstring stem = fileStemOf(m.moduleFile);
+            const std::wstring candidates[] = {
+                m.moduleDir + L"\\" + stem + L".bridge.ini",
+                m.moduleDir + L"\\bridge.ini",
+                m.bundleRoot + L"\\Contents\\Resources\\bridge.ini",  // correct VST3 bundle path
+                m.bundleRoot + L"\\Resources\\bridge.ini",           // legacy wrapper lookup
+                dirnameOf(m.bundleRoot) + L"\\bridge.ini",
+            };
+            for (const std::wstring& c : candidates) {
+                if (readFileBytes(c, text)) {
+                    m.configPath = c;
+                    m.configSource = "ini";
+                    found = true;
+                    break;
+                }
             }
         }
-        std::string err;
+
         if (found && parseBridgeIni(text, m.cfg, &err)) {
             m.loaded = true;
         } else {
-            // Sensible defaults so the module still loads and reports silence.
+            // Never leave the module without an identity: derive a stable name
+            // and a per-file FUID so the host still lists it (and we can log
+            // exactly why it is silent).
+            const std::string stemUtf8 = wideToUtf8(fileStemOf(m.moduleFile));
             m.cfg = BridgeConfig{};
             m.cfg.arch = "x86";
-            m.cfg.name = "JasonPark Bridge (bridge.ini missing)";
-            m.cfg.vendor = "JasonPark Audio";
+            m.cfg.name = stemUtf8.empty() ? std::string("JasonPark Bridge") : stemUtf8;
+            m.cfg.vendor = "Unknown";
             m.cfg.category = "Fx";
-            m.cfg.uid = fuidToHex(hashFuid128("JPB|fallback|" + wideToUtf8(m.moduleDir)));
+            m.cfg.uid = fuidToHex(makeFallbackFuid(wideToUtf8(m.moduleFile)));
+            if (err.empty()) err = "config not found (no embedded RCDATA, no sidecar .bridge.ini)";
         }
         Fuid16 uid;
-        if (fuidFromHex(m.cfg.uid, uid)) m.uid = uid;
-        else m.uid = makePluginFuid(m.cfg.name, m.cfg.vendor, m.cfg.vst2UniqueId, m.cfg.dllPath);
+        if (fuidFromHex(m.cfg.uid, uid)) {
+            m.uid = uid;
+        } else {
+            m.uid = makePluginFuid(m.cfg.name, m.cfg.vendor, m.cfg.vst2UniqueId, m.cfg.dllPath,
+                                   m.cfg.arch);
+            m.cfg.uid = fuidToHex(m.uid);
+        }
+
+        JPB_LOGW("wrapper", L"module=%ls", m.moduleFile.c_str());
+        JPB_LOG("wrapper", "config source=%s loaded=%d name=\"%s\" vendor=\"%s\" arch=%s uid=%s ",
+                m.configSource, m.loaded ? 1 : 0, m.cfg.name.c_str(), m.cfg.vendor.c_str(),
+                m.cfg.arch.c_str(), m.cfg.uid.c_str());
+        if (m.loaded) {
+            JPB_LOGW("wrapper", L"config path=%ls", m.configPath.c_str());
+            JPB_LOG("wrapper", "dll=%s inputs=%d outputs=%d params=%d programs=%d synth=%d editor=%d",
+                    m.cfg.dllPath.c_str(), m.cfg.inputs, m.cfg.outputs, m.cfg.numParams,
+                    m.cfg.numPrograms, m.cfg.isSynth ? 1 : 0, m.cfg.hasEditor ? 1 : 0);
+        } else {
+            JPB_LOG("wrapper", "CONFIG ERROR: %s -> fallback identity used (module will be silent)",
+                    err.c_str());
+        }
     });
 }
 
@@ -288,22 +364,25 @@ struct HelperClient {
     bool ready = false;
     std::string lastError;
 
-    static std::wstring findExecutable(const std::wstring& moduleDir, bool x64Target) {
+    static std::wstring findExecutable(const std::wstring& moduleDir, const std::wstring& helperDir,
+                                       bool x64Target) {
         std::vector<std::wstring> dirs;
         dirs.push_back(moduleDir);
-        dirs.push_back(moduleDir + L"\\..");
-        dirs.push_back(moduleDir + L"\\..\\..");
-        dirs.push_back(moduleDir + L"\\..\\..\\..");
-        dirs.push_back(moduleDir + L"\\..\\..\\..\\..");
+        if (!helperDir.empty()) dirs.push_back(helperDir);
+        std::wstring d = moduleDir;
+        for (int i = 0; i < 4; ++i) {
+            d += L"\\..";
+            dirs.push_back(d);
+        }
         std::vector<std::wstring> names;
         if (x64Target) {
             names = {L"JasonParkBridgeHelper64.exe", L"JasonParkBridgeProbe64.exe"};
         } else {
             names = {L"JasonParkBridgeHelper32.exe"};
         }
-        for (const auto& d : dirs) {
+        for (const auto& dir : dirs) {
             for (const auto& n : names) {
-                std::wstring p = d + L"\\" + n;
+                std::wstring p = dir + L"\\" + n;
                 if (fileExists(p)) {
                     wchar_t full[MAX_PATH * 4]{};
                     if (GetFullPathNameW(p.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr))
@@ -320,12 +399,16 @@ struct HelperClient {
         ctrlTimeoutMs =
             static_cast<uint32_t>(cfg.ctrlTimeoutMs > 0 ? cfg.ctrlTimeoutMs : kDefaultCtrlTimeoutMs);
 
-        const std::wstring exe = findExecutable(moduleDir, x64Helper);
+        const std::wstring helperDir = utf8ToWide(cfg.helperDir);
+        const std::wstring exe = findExecutable(moduleDir, helperDir, x64Helper);
         if (exe.empty()) {
             err = x64Helper ? "JasonParkBridgeProbe64.exe / Helper64.exe not found"
                             : "JasonParkBridgeHelper32.exe not found";
+            JPB_LOGW("wrapper", L"helper not found (searched %ls, helper_dir=%ls)",
+                     moduleDir.c_str(), helperDir.c_str());
             return false;
         }
+        JPB_LOGW("wrapper", L"helper exe=%ls", exe.c_str());
 
         static std::atomic<uint32_t> s_counter{0};
         std::wstring base;
@@ -401,10 +484,15 @@ struct HelperClient {
         const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
         if (!CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, flags, nullptr,
                             nullptr, &si, &pi)) {
-            err = "CreateProcess(helper) failed, error " + std::to_string(GetLastError());
+            const DWORD gle = GetLastError();
+            err = "CreateProcess(helper) failed, error " + std::to_string(gle);
+            JPB_LOG("wrapper", "CreateProcess(%s) failed err=%lu", wideToUtf8(exe).c_str(),
+                    static_cast<unsigned long>(gle));
             stop();
             return false;
         }
+        JPB_LOG("wrapper", "helper started pid=%lu dll=%s", static_cast<unsigned long>(pi.dwProcessId),
+                cfg.dllPath.c_str());
         process = pi.hProcess;
         job = CreateJobObjectW(nullptr, nullptr);
         if (job) {
@@ -428,6 +516,7 @@ struct HelperClient {
                 lastError = shm->call.text;
                 faulted.store(true);
                 err = lastError.empty() ? "plug-in load failed" : lastError;
+                JPB_LOG("wrapper", "helper reported load failure: %s", err.c_str());
                 stop();
                 return false;
             }
@@ -442,6 +531,7 @@ struct HelperClient {
                 lastError = "helper initialisation timed out";
                 faulted.store(true);
                 err = lastError;
+                JPB_LOG("wrapper", "helper init timed out after %u ms", kInitTimeoutMs);
                 stop();
                 return false;
             }
@@ -632,12 +722,109 @@ static VstIntPtr JPB_VST_CALLBACK inProcessAudioMaster(AEffect* effect, VstInt32
                                                         VstInt32 index, VstIntPtr value, void* ptr,
                                                         float opt);
 
+static std::string sehHex(DWORD code) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "0x%08lX", static_cast<unsigned long>(code));
+    return std::string(b);
+}
+
 static BridgeComponent* lookupComponent(AEffect* effect) {
     AcquireSRWLockShared(&g_effectMapLock);
     auto it = g_effectMap.find(effect);
     BridgeComponent* c = (it == g_effectMap.end()) ? nullptr : it->second;
     ReleaseSRWLockShared(&g_effectMapLock);
     return c;
+}
+
+// ---------------------------------------------------------------------------
+//  SEH-isolated in-process VST2 calls (MSVC x64 has real SEH; Clang fallback
+//  compiles to plain calls). All functions below are POD-only so MSVC does
+//  not emit C2712.
+// ---------------------------------------------------------------------------
+static VstIntPtr sehDispatch(AEffect* e, VstInt32 op, VstInt32 idx, VstIntPtr val, void* ptr,
+                             float opt, DWORD& code) {
+    code = 0;
+    VstIntPtr r = 0;
+    JPB_SEH_TRY {
+        r = e->dispatcher(e, op, idx, val, ptr, opt);
+    }
+    JPB_SEH_EXCEPT(code) { r = 0; }
+    return r;
+}
+
+static float sehGetParameter(AEffect* e, VstInt32 idx, DWORD& code) {
+    code = 0;
+    float v = 0.0f;
+    JPB_SEH_TRY {
+        v = e->getParameter(e, idx);
+    }
+    JPB_SEH_EXCEPT(code) { v = 0.0f; }
+    return v;
+}
+
+static void sehSetParameter(AEffect* e, VstInt32 idx, float v, DWORD& code) {
+    code = 0;
+    JPB_SEH_TRY {
+        e->setParameter(e, idx, v);
+    }
+    JPB_SEH_EXCEPT(code) { code = code ? code : 1; }
+}
+
+static bool sehLoadPluginDll(const wchar_t* path, HMODULE& out, DWORD& code) {
+    code = 0;
+    out = nullptr;
+    JPB_SEH_TRY {
+        out = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+    JPB_SEH_EXCEPT(code) { out = nullptr; }
+    return code == 0 && out != nullptr;
+}
+
+static AEffect* sehCallPluginEntry(VstPluginMainProc proc, audioMasterCallback cb, DWORD& code) {
+    code = 0;
+    AEffect* e = nullptr;
+    JPB_SEH_TRY {
+        e = proc(cb);
+    }
+    JPB_SEH_EXCEPT(code) { e = nullptr; }
+    return e;
+}
+
+static void sehProcessF(AEffect* e, float** in, float** out, VstInt32 n, DWORD& code) {
+    code = 0;
+    JPB_SEH_TRY {
+        e->processReplacing(e, in, out, n);
+    }
+    JPB_SEH_EXCEPT(code) { code = code ? code : 1; }
+}
+
+static void sehProcessD(AEffect* e, double** in, double** out, VstInt32 n, DWORD& code) {
+    code = 0;
+    JPB_SEH_TRY {
+        e->processDoubleReplacing(e, in, out, n);
+    }
+    JPB_SEH_EXCEPT(code) { code = code ? code : 1; }
+}
+
+static void sehProcessLegacy(AEffect* e, float** in, float** out, VstInt32 n, DWORD& code) {
+    code = 0;
+    JPB_SEH_TRY {
+        e->process(e, in, out, n);
+    }
+    JPB_SEH_EXCEPT(code) { code = code ? code : 1; }
+}
+
+static bool sehGetVstEntry(HMODULE mod, VstPluginMainProc& out, bool& usedLegacyMain) {
+    out = nullptr;
+    usedLegacyMain = false;
+    FARPROC procRaw = GetProcAddress(mod, "VSTPluginMain");
+    if (!procRaw) {
+        procRaw = GetProcAddress(mod, "main");
+        usedLegacyMain = procRaw != nullptr;
+    }
+    if (!procRaw) return false;
+    std::memcpy(&out, &procRaw, sizeof(out));
+    return out != nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -670,8 +857,8 @@ public:
     tresult PLUGIN_API attached(void* parent, FIDString type) override;
     tresult PLUGIN_API removed() override;
     tresult PLUGIN_API onWheel(float) override { return kResultFalse; }
-    tresult PLUGIN_API onKeyDown(char16, int16, int16) override { return kResultFalse; }
-    tresult PLUGIN_API onKeyUp(char16, int16, int16) override { return kResultFalse; }
+    tresult PLUGIN_API onKeyDown(char16 c, int16 keyCode, int16 modifiers) override;
+    tresult PLUGIN_API onKeyUp(char16 c, int16 keyCode, int16 modifiers) override;
     tresult PLUGIN_API getSize(ViewRect* size) override {
         if (!size) return kInvalidArgument;
         *size = mRect;
@@ -689,7 +876,7 @@ public:
         if (mFrame) mFrame->addRef();
         return kResultOk;
     }
-    tresult PLUGIN_API canResize() override { return kResultFalse; }
+    tresult PLUGIN_API canResize() override { return kResultTrue; }
     tresult PLUGIN_API checkSizeConstraint(ViewRect* rect) override {
         return rect ? kResultOk : kInvalidArgument;
     }
@@ -759,6 +946,7 @@ public:
     uint32 PLUGIN_API getTailSamples() override { return mTailSize > 0 ? mTailSize : kNoTail; }
     tresult PLUGIN_API setProcessing(TBool state) override { return state ? kResultOk : kResultOk; }
     tresult PLUGIN_API process(ProcessData& data) override;
+    tresult processChunk(ProcessData& data);
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         return SingleComponentEffect::queryInterface(iid, obj);
@@ -771,6 +959,7 @@ public:
     bool viewAttached(BridgePlugView* view, void* hwnd);
     void viewRemoved(BridgePlugView* view);
     bool viewNeedsInitialRect(int& w, int& h);
+    bool editKey(bool down, char16 c, int16 keyCode, int16 modifiers);
 
     // ---- helper / IPC operations ----
     bool editOpen(void* parent);
@@ -780,6 +969,13 @@ public:
 private:
     enum class Mode { kNone, kInProcess, kHelper };
     Mode mMode = Mode::kNone;
+
+    // Backend (VST2 DLL / Helper32) is loaded lazily on first real use
+    // (setupProcessing / setActive(true) / createView / state), NOT during
+    // initialize(): Cubase's vst3scanner instantiates and initializes every
+    // module in a tight loop and must not spawn helper processes there.
+    std::once_flag mBackendOnce;
+    std::atomic<bool> mBackendTried{false};
 
     // common metadata
     uint32_t mNumParams = 0;
@@ -794,7 +990,7 @@ private:
     bool mIsSynth = false;
     bool mProgramChunks = false;
     bool mReady = false;
-    bool mFaulted = false;
+    std::atomic<bool> mFaulted{false};
     bool mActive = false;
     std::string mLoadError;
 
@@ -821,8 +1017,10 @@ private:
 
     // in-process audioMaster support
     VstTimeInfo mTimeInfo{};
-    std::vector<VstMidiEvent> mInMidi;
+    std::vector<VstMidiEvent> mInMidi;  // reserved capacity, cleared each block
     std::vector<uint8_t> mInEventsBuf;
+    std::string mDirectoryAnsi;         // audioMasterGetDirectory
+    std::atomic<uint64_t> mUnsupportedLogged{0};
     std::vector<VstMidiEvent> mOutMidi;
     std::atomic<uint32_t> mOutMidiCount{0};
     std::atomic<uint64_t> mResizeSeq{0};
@@ -884,6 +1082,9 @@ private:
     void loadHelperMetadata();
     void loadInProcessMetadata();
     void buildParametersFromMeta();
+    void refreshParameterInfoFromMeta(bool countChanged);
+    void ensureBackendLoaded();
+    void loadBackendOnce();
     std::string metaDisplayFor(uint32_t tag) const;
 
     // monitor thread
@@ -1022,6 +1223,20 @@ void BridgeComponent::monitorLoop() {
             }
         } else if (mMode == Mode::kInProcess) {
             drainUiNotify();
+            // VST2 editors rely on periodic effEditIdle to refresh their UI.
+            // There is no host-side idle callback for in-process x64 DLLs, so
+            // drive it from this monitor thread while a view is attached.
+            if (mEffect && mHasEditor && !mFaulted &&
+                mActiveView.load(std::memory_order_acquire) != nullptr) {
+                DWORD code = 0;
+                tlsSelf = this;
+                sehDispatch(mEffect, vst2::effEditIdle, 0, 0, nullptr, 0.0f, code);
+                tlsSelf = nullptr;
+                if (code != 0) {
+                    mFaulted = true;
+                    JPB_LOG("wrapper", "effEditIdle crashed (SEH %s)", sehHex(code).c_str());
+                }
+            }
             const uint64_t rs = mResizeSeq.load(std::memory_order_acquire);
             if (rs != mLastResizeSeq && rs != 0) {
                 mLastResizeSeq = rs;
@@ -1041,7 +1256,7 @@ VstIntPtr BridgeComponent::handleAudioMaster(VstInt32 opcode, VstInt32 index, Vs
                                              void* ptr, float opt) {
     switch (opcode) {
         case vst2::audioMasterAutomate:
-            if (index >= 0 && static_cast<uint32_t>(index) < mNumParams) {
+            if (index >= 0 && static_cast<uint32_t>(index) < kMaxParams) {
                 const float v = clamp01f(opt);
                 mParamValues[index].store(v, std::memory_order_release);
                 pushUiNotify(index, v, 0);
@@ -1052,9 +1267,74 @@ VstIntPtr BridgeComponent::handleAudioMaster(VstInt32 opcode, VstInt32 index, Vs
         case vst2::audioMasterCurrentId:
             return mEffect ? static_cast<VstIntPtr>(mEffect->uniqueID) : 0;
         case vst2::audioMasterIdle:
+            // Forward host idle to effEditIdle when an editor is open.
+            if (mMode == Mode::kInProcess && mEffect && mHasEditor &&
+                mActiveView.load(std::memory_order_acquire) && !mFaulted) {
+                DWORD code = 0;
+                (void)sehDispatch(mEffect, vst2::effEditIdle, 0, 0, nullptr, 0.0f, code);
+            }
             return 0;
-        case vst2::audioMasterGetTime:
-            return reinterpret_cast<VstIntPtr>(&mTimeInfo);
+        case vst2::audioMasterWantMidi:
+            return 1;
+        case vst2::audioMasterGetNumAutomatableParameters:
+            return static_cast<VstIntPtr>(mNumParams);
+        case vst2::audioMasterGetParameterQuantization:
+            return 1;
+        case vst2::audioMasterWillReplaceOrAccumulate:
+            return 1;  // wrapper zeroes outputs and VST2 processReplacing replaces
+        case vst2::audioMasterGetTime: {
+            // VST2: `value` is a bitmask of requested VstTimeInfo fields.
+            // Return a filtered copy with invalid fields zeroed so plugins that
+            // check flags (or blindly read) both behave correctly.
+            thread_local VstTimeInfo filtered{};
+            const VstInt32 mask = static_cast<VstInt32>(value);
+            const VstTimeInfo& src = mTimeInfo;
+            filtered = src;
+            const VstInt32 valid = src.flags;
+            if ((mask & vst2::kVstTempoValid) == 0 || (valid & vst2::kVstTempoValid) == 0)
+                filtered.tempo = 0.0;
+            if ((mask & vst2::kVstPpqPosValid) == 0 || (valid & vst2::kVstPpqPosValid) == 0)
+                filtered.ppqPos = 0.0;
+            if ((mask & vst2::kVstBarsValid) == 0 || (valid & vst2::kVstBarsValid) == 0)
+                filtered.barStartPos = 0.0;
+            if ((mask & vst2::kVstCyclePosValid) == 0 || (valid & vst2::kVstCyclePosValid) == 0) {
+                filtered.cycleStartPos = 0.0;
+                filtered.cycleEndPos = 0.0;
+            }
+            if ((mask & vst2::kVstTimeSigValid) == 0 || (valid & vst2::kVstTimeSigValid) == 0) {
+                filtered.timeSigNumerator = 0;
+                filtered.timeSigDenominator = 0;
+            }
+            if ((mask & vst2::kVstNanosValid) == 0 || (valid & vst2::kVstNanosValid) == 0)
+                filtered.nanoSeconds = 0.0;
+            if ((mask & vst2::kVstSmpteValid) == 0 || (valid & vst2::kVstSmpteValid) == 0) {
+                filtered.smpteOffset = 0;
+                filtered.smpteFrameRate = 0;
+            }
+            if ((mask & vst2::kVstClockValid) == 0 || (valid & vst2::kVstClockValid) == 0)
+                filtered.samplesToNextClock = 0;
+            filtered.flags = valid & (mask | vst2::kVstTransportChanged |
+                                      vst2::kVstTransportPlaying |
+                                      vst2::kVstTransportRecording);
+            return reinterpret_cast<VstIntPtr>(&filtered);
+        }
+        case vst2::audioMasterGetInputSpeakerArrangement:
+        case vst2::audioMasterGetOutputSpeakerArrangement: {
+            // VstSpeakerArrangement { VstInt32 type; VstInt32 numChannels; VstSpeakerProperties speakers[8]; }
+            if (!ptr) return 0;
+            struct MinimalSpeakerArrangement {
+                VstInt32 type;
+                VstInt32 numChannels;
+                uint8_t speakers[8 * 24];
+            };
+            MinimalSpeakerArrangement* arr = static_cast<MinimalSpeakerArrangement*>(ptr);
+            const uint32_t ch = (opcode == vst2::audioMasterGetInputSpeakerArrangement) ? mNumInputs
+                                                                                        : mNumOutputs;
+            arr->type = ch == 1 ? 0 : (ch == 2 ? 0 : 0);
+            arr->numChannels = static_cast<VstInt32>(std::min<uint32_t>(ch, 8));
+            std::memset(arr->speakers, 0, sizeof(arr->speakers));
+            return 1;
+        }
         case vst2::audioMasterProcessEvents: {
             if (!ptr) return 0;
             VstEvents* events = reinterpret_cast<VstEvents*>(ptr);
@@ -1117,10 +1397,22 @@ VstIntPtr BridgeComponent::handleAudioMaster(VstInt32 opcode, VstInt32 index, Vs
         case vst2::audioMasterGetLanguage:
             return vst2::kVstLangEnglish;
         case vst2::audioMasterGetDirectory: {
-            static std::string dir;
-            if (dir.empty()) dir = wideToUtf8(dirnameOf(mDllPathW));
-            return reinterpret_cast<VstIntPtr>(dir.c_str());
+            // VST2 plugins expect an ANSI (system code page) directory string.
+            if (mDirectoryAnsi.empty() && !mDllPathW.empty()) {
+                const std::wstring dir = dirnameOf(mDllPathW);
+                int need = WideCharToMultiByte(CP_ACP, 0, dir.c_str(), static_cast<int>(dir.size()),
+                                               nullptr, 0, nullptr, nullptr);
+                if (need > 0) {
+                    mDirectoryAnsi.resize(static_cast<std::size_t>(need));
+                    WideCharToMultiByte(CP_ACP, 0, dir.c_str(), static_cast<int>(dir.size()),
+                                        mDirectoryAnsi.data(), need, nullptr, nullptr);
+                }
+            }
+            return reinterpret_cast<VstIntPtr>(mDirectoryAnsi.c_str());
         }
+        case vst2::audioMasterGetPreviousPlug:
+        case vst2::audioMasterGetNextPlug:
+            return 0;
         case vst2::audioMasterUpdateDisplay:
             pushUiNotify(0, 0, 3);
             return 0;
@@ -1132,8 +1424,21 @@ VstIntPtr BridgeComponent::handleAudioMaster(VstInt32 opcode, VstInt32 index, Vs
             return 0;
         case vst2::audioMasterNeedIdle:
             return 1;
-        default:
+        case vst2::audioMasterSetTime:
+        case vst2::audioMasterTempoAt:
+        case vst2::audioMasterPinConnected:
+        case vst2::audioMasterSetOutputSampleRate:
+        case vst2::audioMasterVendorSpecific:
+        case vst2::audioMasterSetIcon:
             return 0;
+        default: {
+            const uint64_t bit = (opcode >= 0 && opcode < 64) ? (1ULL << opcode) : 0ULL;
+            if (bit == 0 || (mUnsupportedLogged.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0) {
+                JPB_LOG("wrapper", "unsupported audioMaster opcode=%d (name-like index=%d)",
+                        static_cast<int>(opcode), static_cast<int>(index));
+            }
+            return 0;
+        }
     }
 }
 
@@ -1142,36 +1447,69 @@ VstIntPtr BridgeComponent::handleAudioMaster(VstInt32 opcode, VstInt32 index, Vs
 // ---------------------------------------------------------------------------
 bool BridgeComponent::loadInProcess(const BridgeConfig& cfg, std::string& err) {
     mDllPathW = utf8ToWide(cfg.dllPath);
-    SetDllDirectoryW(dirnameOf(mDllPathW).c_str());
-    mDll = LoadLibraryExW(mDllPathW.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!mDll) {
-        err = "LoadLibrary failed (error " + std::to_string(GetLastError()) + ")";
+    JPB_LOGW("wrapper", L"in-process LoadLibrary: %ls", mDllPathW.c_str());
+    if (mDllPathW.empty()) {
+        err = "dll_path is empty";
         return false;
     }
-    FARPROC procRaw = GetProcAddress(mDll, "VSTPluginMain");
-    if (!procRaw) procRaw = GetProcAddress(mDll, "main");
-    if (!procRaw) {
+    if (!fileExists(mDllPathW)) {
+        err = "VST2 DLL not found: " + cfg.dllPath;
+        return false;
+    }
+
+    DWORD code = 0;
+    HMODULE mod = nullptr;
+    if (!sehLoadPluginDll(mDllPathW.c_str(), mod, code)) {
+        if (code != 0) {
+            err = "LoadLibrary crashed (SEH " + sehHex(code) + ")";
+        } else {
+            err = "LoadLibrary failed (error " + std::to_string(GetLastError()) + ")";
+        }
+        return false;
+    }
+    mDll = mod;
+
+    bool usedLegacy = false;
+    if (!sehGetVstEntry(mDll, mEntry, usedLegacy)) {
         err = "VSTPluginMain / main export not found";
+        unloadInProcess();
         return false;
     }
-    std::memcpy(&mEntry, &procRaw, sizeof(mEntry));
+    JPB_LOG("wrapper", "VST2 entry export=%s", usedLegacy ? "main" : "VSTPluginMain");
+
     tlsSelf = this;
-    mEffect = mEntry(inProcessAudioMaster);
+    DWORD entryCode = 0;
+    AEffect* eff = sehCallPluginEntry(mEntry, inProcessAudioMaster, entryCode);
     tlsSelf = nullptr;
-    if (!mEffect || mEffect->magic != vst2::kEffectMagic || !mEffect->dispatcher) {
-        err = "VSTPluginMain returned an invalid AEffect";
-        mEffect = nullptr;
+    if (entryCode != 0) {
+        err = "VSTPluginMain crashed (SEH " + sehHex(entryCode) + ")";
+        unloadInProcess();
         return false;
     }
+    if (!eff || eff->magic != vst2::kEffectMagic || !eff->dispatcher) {
+        err = "VSTPluginMain returned an invalid AEffect";
+        unloadInProcess();
+        return false;
+    }
+    mEffect = eff;
     // register for callbacks not on the audio thread
     AcquireSRWLockExclusive(&g_effectMapLock);
     g_effectMap[mEffect] = this;
     ReleaseSRWLockExclusive(&g_effectMapLock);
 
     AEffect* e = mEffect;
-    e->dispatcher(e, vst2::effOpen, 0, 0, nullptr, 0.0f);
+    DWORD dcode = 0;
+    tlsSelf = this;
+    sehDispatch(e, vst2::effOpen, 0, 0, nullptr, 0.0f, dcode);
+    tlsSelf = nullptr;
+    if (dcode != 0) {
+        err = "effOpen crashed (SEH " + sehHex(dcode) + ")";
+        unloadInProcess();
+        return false;
+    }
 
-    mNumParams = e->numParams > 0 ? std::min<uint32_t>(static_cast<uint32_t>(e->numParams), kMaxParams) : 0u;
+    mNumParams =
+        e->numParams > 0 ? std::min<uint32_t>(static_cast<uint32_t>(e->numParams), kMaxParams) : 0u;
     mNumPrograms = static_cast<uint32_t>(std::max(0, e->numPrograms));
     mNumInputs = static_cast<uint32_t>(std::max(0, e->numInputs));
     mNumOutputs = static_cast<uint32_t>(std::max(0, e->numOutputs));
@@ -1180,63 +1518,116 @@ bool BridgeComponent::loadInProcess(const BridgeConfig& cfg, std::string& err) {
                  ((e->flags & vst2::effFlagsCanDoubleReplacing) != 0);
     mUseDouble = cfg.doublePrecision && mCanDouble;
     mHasEditor = (e->flags & vst2::effFlagsHasEditor) != 0;
-    mIsSynth = (e->flags & vst2::effFlagsIsSynth) != 0 ||
-               e->dispatcher(e, vst2::effGetPlugCategory, 0, 0, nullptr, 0.0f) == vst2::kPlugCategSynth;
+    int64_t category = 0;
+    tlsSelf = this;
+    category = sehDispatch(e, vst2::effGetPlugCategory, 0, 0, nullptr, 0.0f, dcode);
+    tlsSelf = nullptr;
+    mIsSynth = (e->flags & vst2::effFlagsIsSynth) != 0 || category == vst2::kPlugCategSynth;
     mProgramChunks = (e->flags & vst2::effFlagsProgramChunks) != 0;
-    int64_t tail = e->dispatcher(e, vst2::effGetTailSize, 0, 0, nullptr, 0.0f);
+    tlsSelf = this;
+    int64_t tail = sehDispatch(e, vst2::effGetTailSize, 0, 0, nullptr, 0.0f, dcode);
+    tlsSelf = nullptr;
     mTailSize = tail > 0 ? static_cast<uint32_t>(tail) : 0u;
 
     mSampleRate = 48000.0;
     mMaxBlockSize = 1024;
-    e->dispatcher(e, vst2::effSetSampleRate, 0, 0, nullptr, static_cast<float>(mSampleRate));
-    e->dispatcher(e, vst2::effSetBlockSize, 0, static_cast<VstIntPtr>(mMaxBlockSize), nullptr, 0.0f);
-    if (mUseDouble) e->dispatcher(e, vst2::effSetProcessPrecision, 0, 1, nullptr, 0.0f);
-    e->dispatcher(e, vst2::effMainsChanged, 0, 0, nullptr, 0.0f);
+    tlsSelf = this;
+    sehDispatch(e, vst2::effSetSampleRate, 0, 0, nullptr, static_cast<float>(mSampleRate), dcode);
+    sehDispatch(e, vst2::effSetBlockSize, 0, static_cast<VstIntPtr>(mMaxBlockSize), nullptr, 0.0f, dcode);
+    if (mUseDouble) sehDispatch(e, vst2::effSetProcessPrecision, 0, 1, nullptr, 0.0f, dcode);
+    sehDispatch(e, vst2::effMainsChanged, 0, 0, nullptr, 0.0f, dcode);
+    tlsSelf = nullptr;
+    if (dcode != 0) {
+        err = "plugin init dispatcher crashed (SEH " + sehHex(dcode) + ")";
+        unloadInProcess();
+        return false;
+    }
 
     // param metadata
     mMeta.resize(mNumParams);
     for (uint32_t i = 0; i < mNumParams; ++i) {
         ParamMeta& pm = mMeta[i];
         char buf[64]{};
-        e->dispatcher(e, vst2::effGetParamName, static_cast<VstInt32>(i), 0, buf, 0.0f);
+        DWORD pcode = 0;
+        tlsSelf = this;
+        sehDispatch(e, vst2::effGetParamName, static_cast<VstInt32>(i), 0, buf, 0.0f, pcode);
+        tlsSelf = nullptr;
         pm.name = buf;
         std::memset(buf, 0, sizeof(buf));
-        e->dispatcher(e, vst2::effGetParamLabel, static_cast<VstInt32>(i), 0, buf, 0.0f);
+        tlsSelf = this;
+        sehDispatch(e, vst2::effGetParamLabel, static_cast<VstInt32>(i), 0, buf, 0.0f, pcode);
+        tlsSelf = nullptr;
         pm.label = buf;
         std::memset(buf, 0, sizeof(buf));
-        e->dispatcher(e, vst2::effGetParamDisplay, static_cast<VstInt32>(i), 0, buf, 0.0f);
+        tlsSelf = this;
+        sehDispatch(e, vst2::effGetParamDisplay, static_cast<VstInt32>(i), 0, buf, 0.0f, pcode);
+        tlsSelf = nullptr;
         pm.display = buf;
         vst2::VstParameterProperties props{};
-        if (e->dispatcher(e, vst2::effGetParameterProperties, static_cast<VstInt32>(i), 0, &props, 0.0f) > 0) {
+        tlsSelf = this;
+        int64_t hasProps =
+            sehDispatch(e, vst2::effGetParameterProperties, static_cast<VstInt32>(i), 0, &props, 0.0f, pcode);
+        tlsSelf = nullptr;
+        if (hasProps > 0) {
             pm.propsValid = true;
             pm.flags = static_cast<uint32_t>(props.flags);
             pm.minInteger = props.minInteger;
             pm.maxInteger = props.maxInteger;
-            pm.shortLabel = std::string(props.shortLabel, strnlen(props.shortLabel, sizeof(props.shortLabel)));
+            pm.shortLabel =
+                std::string(props.shortLabel, strnlen(props.shortLabel, sizeof(props.shortLabel)));
             if (props.flags & vst2::kVstParameterIsSwitch) pm.stepCount = 1;
             else if (props.flags & vst2::kVstParameterUsesIntegerMinMax)
                 pm.stepCount = std::max(0, props.maxInteger - props.minInteger);
             else pm.stepCount = 0;
         }
-        pm.canAutomate = e->dispatcher(e, vst2::effCanBeAutomated, static_cast<VstInt32>(i), 0,
-                                       nullptr, 0.0f) != 0;
-        mParamValues[i].store(clamp01f(e->getParameter(e, static_cast<VstInt32>(i))),
-                              std::memory_order_relaxed);
+        tlsSelf = this;
+        int64_t canAuto =
+            sehDispatch(e, vst2::effCanBeAutomated, static_cast<VstInt32>(i), 0, nullptr, 0.0f, pcode);
+        tlsSelf = nullptr;
+        pm.canAutomate = canAuto != 0;
+        DWORD gcode = 0;
+        tlsSelf = this;
+        const float pv = sehGetParameter(e, static_cast<VstInt32>(i), gcode);
+        tlsSelf = nullptr;
+        mParamValues[i].store(clamp01f(pv), std::memory_order_relaxed);
+        if (gcode != 0) {
+            err = "getParameter crashed (SEH " + sehHex(gcode) + ")";
+            unloadInProcess();
+            return false;
+        }
     }
 
-    mInMidi.resize(kMidiQueueCapacity);
-    mInEventsBuf.resize(sizeof(vst2::VstInt32) + sizeof(vst2::VstIntPtr) +
-                        sizeof(VstEvent*) * kMidiQueueCapacity);
-    mOutMidi.resize(kMidiQueueCapacity);
+    // NOTE: reserve (not resize) so push_back in pushInMidi actually appends
+    // up to kMidiQueueCapacity events. (Previously resize() pre-filled the
+    // vector to capacity, which made the size check drop every MIDI event.)
+    mInMidi.clear();
+    mInMidi.reserve(kMidiQueueCapacity);
+    // VstEvents: header (numEvents + reserved) with pointer array aligned to
+    // sizeof(void*), so use offsetof(VstEvents, events) for the allocation.
+    mInEventsBuf.assign(offsetof(vst2::VstEvents, events) +
+                            sizeof(VstEvent*) * kMidiQueueCapacity,
+                        0);
+    mOutMidi.assign(kMidiQueueCapacity, VstMidiEvent{});
+    mOutMidiCount.store(0, std::memory_order_relaxed);
+
+    JPB_LOG("wrapper",
+            "in-process loaded: params=%u programs=%u in=%u out=%u flags=0x%08X category=%lld tail=%u",
+            mNumParams, mNumPrograms, mNumInputs, mNumOutputs, static_cast<unsigned>(e->flags),
+            static_cast<long long>(category), mTailSize);
     return true;
 }
 
 void BridgeComponent::unloadInProcess() {
     if (mEffect) {
+        // Keep the effect->component mapping alive while effClose runs so any
+        // audioMaster callbacks fired from effClose still reach us.
+        DWORD c = 0;
+        tlsSelf = this;
+        sehDispatch(mEffect, vst2::effClose, 0, 0, nullptr, 0.0f, c);
+        tlsSelf = nullptr;
         AcquireSRWLockExclusive(&g_effectMapLock);
         g_effectMap.erase(mEffect);
         ReleaseSRWLockExclusive(&g_effectMapLock);
-        mEffect->dispatcher(mEffect, vst2::effClose, 0, 0, nullptr, 0.0f);
         mEffect = nullptr;
     }
     if (mDll) {
@@ -1323,8 +1714,45 @@ std::string BridgeComponent::metaDisplayFor(uint32_t tag) const {
     return {};
 }
 
+void BridgeComponent::refreshParameterInfoFromMeta(bool countChanged) {
+    if (mMeta.size() < mNumParams) mMeta.resize(mNumParams);
+    if (countChanged || parameters.getParameterCount() != static_cast<int32>(mNumParams)) {
+        parameters.removeAll();
+        buildParametersFromMeta();
+        if (IComponentHandler* handler = getComponentHandler()) {
+            handler->restartComponent(kParamTitlesChanged | kParamValuesChanged |
+                                      kParamIDMappingChanged);
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < mNumParams; ++i) {
+        Parameter* p = parameters.getParameter(static_cast<ParamID>(i));
+        if (!p) continue;
+        const ParamMeta& pm = mMeta[i];
+        ParameterInfo& pi = p->getInfo();
+        std::string name = pm.name.empty() ? ("Param " + std::to_string(i + 1)) : pm.name;
+        copyAnsiToChar16(name, pi.title, 128);
+        copyAnsiToChar16(pm.label, pi.units, 128);
+        std::string shortT = pm.shortLabel.empty() ? name.substr(0, 16) : pm.shortLabel;
+        copyAnsiToChar16(shortT, pi.shortTitle, 128);
+        pi.stepCount = pm.stepCount;
+        pi.flags = pm.canAutomate ? ParameterInfo::kCanAutomate : ParameterInfo::kNoFlags;
+    }
+    if (IComponentHandler* handler = getComponentHandler()) {
+        handler->restartComponent(kParamTitlesChanged | kParamValuesChanged);
+    }
+}
+
 // ---------------------------------------------------------------------------
 //  initialize / terminate
+// ---------------------------------------------------------------------------
+//  Scanning safety: initialize() only reads the (embedded) config and builds
+//  buses/parameters from it. The real VST2 backend (in-process LoadLibrary or
+//  Helper32 process) is not touched until the host actually uses the plug-in
+//  (setupProcessing / setActive(true) / state / editor). Cubase 13+'s
+//  vst3scanner instantiates every module in a tight loop: spawning helper
+//  processes or loading third-party DLLs there caused slow scans, timeouts
+//  and blacklisting.
 // ---------------------------------------------------------------------------
 tresult PLUGIN_API BridgeComponent::initialize(FUnknown* context) {
     tresult res = SingleComponentEffect::initialize(context);
@@ -1335,77 +1763,52 @@ tresult PLUGIN_API BridgeComponent::initialize(FUnknown* context) {
 
     mFaulted = false;
     mReady = false;
+    mBackendTried.store(false, std::memory_order_release);
     mLoadError.clear();
     mMode = Mode::kNone;
+    mActive = false;
+    mUseHelper = false;
+    mUseDouble = cfg.doublePrecision;
+    mCanDouble = cfg.doublePrecision;
 
-    const bool wantX64Helper = (cfg.arch == "x64") && cfg.sandboxX64;
-    const bool inProcess = (cfg.arch == "x64") && !cfg.sandboxX64;
+    // Metadata from the embedded config (written by the Builder probe).
+    mNumParams = static_cast<uint32_t>(std::clamp(cfg.numParams, 0, static_cast<int>(kMaxParams)));
+    mNumPrograms = static_cast<uint32_t>(std::max(0, cfg.numPrograms));
+    mNumInputs = static_cast<uint32_t>(std::clamp(cfg.inputs, 0, 8));
+    mNumOutputs = static_cast<uint32_t>(std::clamp(cfg.outputs, 0, 8));
+    mInitialDelay = static_cast<uint32_t>(std::max(0, cfg.initialDelay));
+    mTailSize = static_cast<uint32_t>(std::max(0, cfg.tailSize));
+    mHasEditor = cfg.hasEditor;
+    mIsSynth = cfg.isSynth || cfg.plugCategory == vst2::kPlugCategSynth;
+    mProgramChunks = (cfg.vst2Flags & vst2::effFlagsProgramChunks) != 0;
+    mSampleRate = 48000.0;
+    mMaxBlockSize = 1024;
+    mTimeInfo = VstTimeInfo{};
+    mTimeInfo.sampleRate = mSampleRate;
+    mTimeInfo.tempo = 120.0;
+    mTimeInfo.flags = vst2::kVstTempoValid;
 
-    bool ok = false;
-    std::string err;
-    if (g_module.loaded && inProcess) {
-        ok = loadInProcess(cfg, err);
-        if (ok) {
-            mMode = Mode::kInProcess;
-            mUseHelper = false;
-            loadInProcessMetadata();
-        }
-    } else {
-        // x86, or x64 sandbox requested, or bridge.ini missing (try helper if possible)
-        mHelper.rtTimeoutMs = static_cast<uint32_t>(cfg.rtTimeoutMs > 0 ? cfg.rtTimeoutMs : kDefaultRtTimeoutMs);
-        mHelper.ctrlTimeoutMs =
-            static_cast<uint32_t>(cfg.ctrlTimeoutMs > 0 ? cfg.ctrlTimeoutMs : kDefaultCtrlTimeoutMs);
-        ok = g_module.loaded && mHelper.start(cfg, g_module.moduleDir, wantX64Helper, err);
-        if (ok) {
-            mMode = Mode::kHelper;
-            mUseHelper = true;
-            mLastEditSeq = 0;
-            mLastResizeSeq = 0;
-            mLastHelperTimeoutCount = 0;
-            loadHelperMetadata();
-        } else if (wantX64Helper) {
-            // sandbox helper missing: fall back to direct x64 in-process
-            err.clear();
-            ok = loadInProcess(cfg, err);
-            if (ok) {
-                mMode = Mode::kInProcess;
-                mUseHelper = false;
-                loadInProcessMetadata();
-            }
-        }
+    mMeta.assign(mNumParams, ParamMeta{});
+    for (uint32_t i = 0; i < mNumParams; ++i) {
+        mMeta[i].name = "Param " + std::to_string(i + 1);
+        mMeta[i].canAutomate = true;
+        mParamValues[i].store(0.0f, std::memory_order_relaxed);
     }
 
-    if (!ok) {
-        mFaulted = true;
-        mLoadError = err.empty() ? "bridge backend unavailable" : err;
-        // Fallback parameter list from bridge.ini so the host can still instantiate
-        mNumParams = static_cast<uint32_t>(std::clamp(cfg.numParams, 0, static_cast<int>(kMaxParams)));
-        mNumInputs = static_cast<uint32_t>(std::clamp(cfg.inputs, 0, 8));
-        mNumOutputs = static_cast<uint32_t>(std::clamp(cfg.outputs, 0, 8));
-        mHasEditor = cfg.hasEditor && cfg.arch == "x64";
-        mMeta.resize(mNumParams);
-        for (uint32_t i = 0; i < mNumParams; ++i) {
-            mMeta[i].name = "Param " + std::to_string(i + 1);
-            mMeta[i].canAutomate = true;
-            mParamValues[i].store(0.0f, std::memory_order_relaxed);
-        }
-    } else {
-        mReady = true;
-    }
-
-    // Buses
+    // Buses (must be stable right after initialize for the host/scanner).
     auto arrangementFor = [](uint32_t ch) -> SpeakerArrangement {
         switch (ch) {
             case 1: return SpeakerArr::kMono;
             case 2: return SpeakerArr::kStereo;
+            case 3: return SpeakerArr::k30Cine;
             case 4: return SpeakerArr::k40Music;
+            case 5: return SpeakerArr::k50;
             case 6: return SpeakerArr::k51;
+            case 7: return SpeakerArr::k70Cine;
+            case 8: return SpeakerArr::k71Music;
             default: {
                 if (ch == 0) return 0;
-                SpeakerArrangement a = 0;
-                for (uint32_t i = 0; i < ch && i < 8; ++i)
-                    a |= static_cast<SpeakerArrangement>(1ULL << (i + 36));  // generic speakers
-                return a ? a : SpeakerArr::kStereo;
+                return SpeakerArr::kStereo;
             }
         }
     };
@@ -1422,10 +1825,94 @@ tresult PLUGIN_API BridgeComponent::initialize(FUnknown* context) {
 
     buildParametersFromMeta();
 
-    mTerminating.store(false, std::memory_order_release);
-    mMonitorStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    mMonitorThread = CreateThread(nullptr, 0, monitorThreadProc, this, 0, nullptr);
+    JPB_LOG("wrapper",
+            "initialize: name=\"%s\" loaded=%d params=%u in=%u out=%u synth=%d editor=%d (backend deferred)",
+            cfg.name.c_str(), g_module.loaded ? 1 : 0, mNumParams, mNumInputs, mNumOutputs,
+            mIsSynth ? 1 : 0, mHasEditor ? 1 : 0);
+    if (!g_module.loaded) {
+        mLoadError = "bridge config missing";
+        JPB_LOG("wrapper", "initialize: WARNING config missing -> plug-in will be silent (see log above)");
+    }
     return kResultOk;
+}
+
+void BridgeComponent::ensureBackendLoaded() {
+    std::call_once(mBackendOnce, [this] { loadBackendOnce(); });
+}
+
+void BridgeComponent::loadBackendOnce() {
+    mBackendTried.store(true, std::memory_order_release);
+    const BridgeConfig& cfg = g_module.cfg;
+    mFaulted = false;
+    mLoadError.clear();
+    if (!g_module.loaded) {
+        mFaulted = true;
+        mLoadError = "bridge config missing";
+        JPB_LOG("wrapper", "backend load skipped: config missing");
+        return;
+    }
+
+    const bool wantX64Helper = (cfg.arch == "x64") && cfg.sandboxX64;
+    const bool inProcess = (cfg.arch == "x64") && !cfg.sandboxX64;
+
+    bool ok = false;
+    std::string err;
+    if (inProcess) {
+        ok = loadInProcess(cfg, err);
+        if (ok) {
+            mMode = Mode::kInProcess;
+            mUseHelper = false;
+            loadInProcessMetadata();
+        }
+    } else {
+        mHelper.rtTimeoutMs = static_cast<uint32_t>(cfg.rtTimeoutMs > 0 ? cfg.rtTimeoutMs : kDefaultRtTimeoutMs);
+        mHelper.ctrlTimeoutMs =
+            static_cast<uint32_t>(cfg.ctrlTimeoutMs > 0 ? cfg.ctrlTimeoutMs : kDefaultCtrlTimeoutMs);
+        ok = mHelper.start(cfg, g_module.moduleDir, wantX64Helper, err);
+        if (ok) {
+            mMode = Mode::kHelper;
+            mUseHelper = true;
+            mLastEditSeq = 0;
+            mLastResizeSeq = 0;
+            mLastHelperTimeoutCount = 0;
+            loadHelperMetadata();
+        } else if (wantX64Helper) {
+            JPB_LOG("wrapper", "x64 sandbox helper failed (%s); falling back to in-process", err.c_str());
+            err.clear();
+            ok = loadInProcess(cfg, err);
+            if (ok) {
+                mMode = Mode::kInProcess;
+                mUseHelper = false;
+                loadInProcessMetadata();
+            }
+        }
+    }
+
+    if (!ok) {
+        mFaulted = true;
+        mReady = false;
+        mLoadError = err.empty() ? "bridge backend unavailable" : err;
+        JPB_LOG("wrapper", "backend load FAILED: %s", mLoadError.c_str());
+        return;
+    }
+
+    mReady = true;
+    const bool countChanged =
+        mNumParams != static_cast<uint32_t>(std::clamp(cfg.numParams, 0, static_cast<int>(kMaxParams)));
+    refreshParameterInfoFromMeta(countChanged);
+    for (uint32_t i = 0; i < mNumParams && i < kMaxParams; ++i) {
+        if (Parameter* p = parameters.getParameter(static_cast<ParamID>(i)))
+            p->setNormalized(mParamValues[i].load(std::memory_order_acquire));
+    }
+
+    mTerminating.store(false, std::memory_order_release);
+    if (!mMonitorStop) mMonitorStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!mMonitorThread && mMonitorStop) {
+        mMonitorThread = CreateThread(nullptr, 0, monitorThreadProc, this, 0, nullptr);
+    }
+    JPB_LOG("wrapper", "backend ready: mode=%s params=%u programs=%u in=%u out=%u",
+            mMode == Mode::kHelper ? "helper" : "in-process", mNumParams, mNumPrograms, mNumInputs,
+            mNumOutputs);
 }
 
 tresult PLUGIN_API BridgeComponent::terminate() {
@@ -1462,9 +1949,14 @@ void BridgeComponent::backendSetSampleRate(double sr) {
         mHelper.call(CallKind::kSetSampleRate, 0, 0, static_cast<float>(sr), nullptr, 0, nullptr, r, r32,
                      nullptr, nullptr);
     } else if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        mEffect->dispatcher(mEffect, vst2::effSetSampleRate, 0, 0, nullptr, static_cast<float>(sr));
+        sehDispatch(mEffect, vst2::effSetSampleRate, 0, 0, nullptr, static_cast<float>(sr), code);
         tlsSelf = nullptr;
+        if (code != 0) {
+            mFaulted = true;
+            JPB_LOG("wrapper", "effSetSampleRate crashed (SEH %s)", sehHex(code).c_str());
+        }
     }
 }
 
@@ -1475,9 +1967,14 @@ void BridgeComponent::backendSetBlockSize(int32 bs) {
         int32_t r32 = 0;
         mHelper.call(CallKind::kSetBlockSize, 0, bs, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr);
     } else if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        mEffect->dispatcher(mEffect, vst2::effSetBlockSize, 0, static_cast<VstIntPtr>(bs), nullptr, 0.0f);
+        sehDispatch(mEffect, vst2::effSetBlockSize, 0, static_cast<VstIntPtr>(bs), nullptr, 0.0f, code);
         tlsSelf = nullptr;
+        if (code != 0) {
+            mFaulted = true;
+            JPB_LOG("wrapper", "effSetBlockSize crashed (SEH %s)", sehHex(code).c_str());
+        }
     }
 }
 
@@ -1488,9 +1985,20 @@ void BridgeComponent::backendSetMainsChanged(bool on) {
         mHelper.call(CallKind::kMainsChanged, 0, on ? 1 : 0, 0.0f, nullptr, 0, nullptr, r, r32, nullptr,
                      nullptr);
     } else if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        mEffect->dispatcher(mEffect, vst2::effMainsChanged, 0, on ? 1 : 0, nullptr, 0.0f);
+        if (on) {
+            sehDispatch(mEffect, vst2::effMainsChanged, 0, 1, nullptr, 0.0f, code);
+            if (code == 0) sehDispatch(mEffect, vst2::effStartProcess, 0, 0, nullptr, 0.0f, code);
+        } else {
+            sehDispatch(mEffect, vst2::effStopProcess, 0, 0, nullptr, 0.0f, code);
+            if (code == 0) sehDispatch(mEffect, vst2::effMainsChanged, 0, 0, nullptr, 0.0f, code);
+        }
         tlsSelf = nullptr;
+        if (code != 0) {
+            mFaulted = true;
+            JPB_LOG("wrapper", "effMainsChanged/StartProcess crashed (SEH %s)", sehHex(code).c_str());
+        }
     }
 }
 
@@ -1503,10 +2011,11 @@ bool BridgeComponent::backendSetParam(int32_t index, float v) {
         return mHelper.call(CallKind::kSetParam, index, 0, v, nullptr, 0, nullptr, r, r32, nullptr, nullptr);
     }
     if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        mEffect->setParameter(mEffect, index, v);
+        sehSetParameter(mEffect, index, v, code);
         tlsSelf = nullptr;
-        return true;
+        return code == 0;
     }
     return false;
 }
@@ -1520,11 +2029,13 @@ bool BridgeComponent::backendSetParamBulk(const std::vector<float>& vals) {
                             nullptr, nullptr);
     }
     if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
         const uint32_t n = static_cast<uint32_t>(std::min<std::size_t>(vals.size(), mNumParams));
-        for (uint32_t i = 0; i < n; ++i) mEffect->setParameter(mEffect, static_cast<VstInt32>(i), clamp01f(vals[i]));
+        for (uint32_t i = 0; i < n && code == 0; ++i)
+            sehSetParameter(mEffect, static_cast<VstInt32>(i), clamp01f(vals[i]), code);
         tlsSelf = nullptr;
-        return true;
+        return code == 0;
     }
     return false;
 }
@@ -1542,8 +2053,15 @@ void BridgeComponent::backendRefreshParams(std::vector<float>& out) {
     }
     if (mMode == Mode::kInProcess && mEffect) {
         tlsSelf = this;
-        for (uint32_t i = 0; i < mNumParams; ++i)
-            out[i] = clamp01f(mEffect->getParameter(mEffect, static_cast<VstInt32>(i)));
+        for (uint32_t i = 0; i < mNumParams; ++i) {
+            DWORD code = 0;
+            const float v = sehGetParameter(mEffect, static_cast<VstInt32>(i), code);
+            out[i] = clamp01f(v);
+            if (code != 0) {
+                mFaulted = true;
+                break;
+            }
+        }
         tlsSelf = nullptr;
     }
 }
@@ -1558,8 +2076,9 @@ int32_t BridgeComponent::backendGetProgram() {
         return 0;
     }
     if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        int64_t v = mEffect->dispatcher(mEffect, vst2::effGetProgram, 0, 0, nullptr, 0.0f);
+        int64_t v = sehDispatch(mEffect, vst2::effGetProgram, 0, 0, nullptr, 0.0f, code);
         tlsSelf = nullptr;
         return static_cast<int32_t>(v);
     }
@@ -1574,8 +2093,9 @@ bool BridgeComponent::backendSetProgram(int32_t prog) {
         if (!mHelper.call(CallKind::kSetProgram, 0, prog, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr))
             return false;
     } else if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        mEffect->dispatcher(mEffect, vst2::effSetProgram, 0, prog, nullptr, 0.0f);
+        sehDispatch(mEffect, vst2::effSetProgram, 0, prog, nullptr, 0.0f, code);
         tlsSelf = nullptr;
     } else {
         return false;
@@ -1607,8 +2127,9 @@ std::string BridgeComponent::backendQueryString(CallKind kind, int32_t index) {
             default: op = vst2::effGetEffectName; break;
         }
         char buf[128]{};
+        DWORD code = 0;
         tlsSelf = this;
-        mEffect->dispatcher(mEffect, op, index, 0, buf, 0.0f);
+        sehDispatch(mEffect, op, index, 0, buf, 0.0f, code);
         tlsSelf = nullptr;
         buf[sizeof(buf) - 1] = 0;
         return buf;
@@ -1634,8 +2155,9 @@ int64_t BridgeComponent::backendQueryInt(CallKind kind, int32_t index) {
             case CallKind::kCanBeAutomated: op = vst2::effCanBeAutomated; break;
             default: break;
         }
+        DWORD code = 0;
         tlsSelf = this;
-        int64_t v = mEffect->dispatcher(mEffect, op, index, 0, nullptr, 0.0f);
+        int64_t v = sehDispatch(mEffect, op, index, 0, nullptr, 0.0f, code);
         tlsSelf = nullptr;
         return v;
     }
@@ -1652,9 +2174,10 @@ bool BridgeComponent::backendCanDo(const std::string& what) {
         return false;
     }
     if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        int64_t v = mEffect->dispatcher(mEffect, vst2::effCanDo, 0, 0,
-                                        const_cast<char*>(what.c_str()), 0.0f);
+        int64_t v = sehDispatch(mEffect, vst2::effCanDo, 0, 0,
+                                const_cast<char*>(what.c_str()), 0.0f, code);
         tlsSelf = nullptr;
         return v > 0;
     }
@@ -1672,9 +2195,10 @@ bool BridgeComponent::backendString2Param(int32_t index, const std::string& text
         return false;
     }
     if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        int64_t v = mEffect->dispatcher(mEffect, vst2::effString2Parameter, index, 0,
-                                        const_cast<char*>(text.c_str()), 0.0f);
+        int64_t v = sehDispatch(mEffect, vst2::effString2Parameter, index, 0,
+                                const_cast<char*>(text.c_str()), 0.0f, code);
         tlsSelf = nullptr;
         return v != 0;
     }
@@ -1693,10 +2217,11 @@ bool BridgeComponent::backendGetChunk(int32_t index, std::vector<uint8_t>& out) 
     }
     if (mMode == Mode::kInProcess && mEffect) {
         void* ptr = nullptr;
+        DWORD code = 0;
         tlsSelf = this;
-        int64_t n = mEffect->dispatcher(mEffect, vst2::effGetChunk, index, 0, &ptr, 0.0f);
+        int64_t n = sehDispatch(mEffect, vst2::effGetChunk, index, 0, &ptr, 0.0f, code);
         tlsSelf = nullptr;
-        if (n <= 0 || !ptr) return false;
+        if (code != 0 || n <= 0 || !ptr) return false;
         const uint32_t bytes = static_cast<uint32_t>(std::min<int64_t>(n, kChunkCapacity));
         out.resize(bytes);
         std::memcpy(out.data(), ptr, bytes);
@@ -1717,12 +2242,13 @@ bool BridgeComponent::backendSetChunk(int32_t index, const std::vector<uint8_t>&
         return true;
     }
     if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        int64_t v = mEffect->dispatcher(mEffect, vst2::effSetChunk, index,
-                                        static_cast<VstIntPtr>(data.size()),
-                                        const_cast<uint8_t*>(data.data()), 0.0f);
+        int64_t v = sehDispatch(mEffect, vst2::effSetChunk, index,
+                                static_cast<VstIntPtr>(data.size()),
+                                const_cast<uint8_t*>(data.data()), 0.0f, code);
         tlsSelf = nullptr;
-        return v != 0;
+        return code == 0 && v != 0;
     }
     return false;
 }
@@ -1740,8 +2266,9 @@ std::string BridgeComponent::backendGetParamDisplay(int32_t index) {
     }
     if (mMode == Mode::kInProcess && mEffect) {
         char buf[64]{};
+        DWORD code = 0;
         tlsSelf = this;
-        mEffect->dispatcher(mEffect, vst2::effGetParamDisplay, index, 0, buf, 0.0f);
+        sehDispatch(mEffect, vst2::effGetParamDisplay, index, 0, buf, 0.0f, code);
         tlsSelf = nullptr;
         buf[sizeof(buf) - 1] = 0;
         return buf;
@@ -1768,10 +2295,11 @@ bool BridgeComponent::editGetRect(int& w, int& h) {
         }
     } else if (mMode == Mode::kInProcess && mEffect) {
         void* ptr = nullptr;
+        DWORD code = 0;
         tlsSelf = this;
-        mEffect->dispatcher(mEffect, vst2::effEditGetRect, 0, 0, &ptr, 0.0f);
+        sehDispatch(mEffect, vst2::effEditGetRect, 0, 0, &ptr, 0.0f, code);
         tlsSelf = nullptr;
-        if (ptr) {
+        if (code == 0 && ptr) {
             const ERect* r = reinterpret_cast<const ERect*>(ptr);
             w = static_cast<int>(r->right) - static_cast<int>(r->left);
             h = static_cast<int>(r->bottom) - static_cast<int>(r->top);
@@ -1795,9 +2323,15 @@ bool BridgeComponent::editOpen(void* parent) {
         return r != 0;
     }
     if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        int64_t v = mEffect->dispatcher(mEffect, vst2::effEditOpen, 0, 0, parent, 0.0f);
+        int64_t v = sehDispatch(mEffect, vst2::effEditOpen, 0, 0, parent, 0.0f, code);
         tlsSelf = nullptr;
+        if (code != 0) {
+            mFaulted = true;
+            JPB_LOG("wrapper", "effEditOpen crashed (SEH %s)", sehHex(code).c_str());
+            return false;
+        }
         return v != 0;
     }
     return false;
@@ -1809,16 +2343,41 @@ void BridgeComponent::editClose() {
         int32_t r32 = 0;
         mHelper.call(CallKind::kEditClose, 0, 0, 0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr);
     } else if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
         tlsSelf = this;
-        mEffect->dispatcher(mEffect, vst2::effEditClose, 0, 0, nullptr, 0.0f);
+        sehDispatch(mEffect, vst2::effEditClose, 0, 0, nullptr, 0.0f, code);
         tlsSelf = nullptr;
     }
+}
+
+bool BridgeComponent::editKey(bool down, char16 c, int16 keyCode, int16 modifiers) {
+    if (!mReady || mFaulted) return false;
+    const VstInt32 op = down ? vst2::effEditKeyDown : vst2::effEditKeyUp;
+    if (mMode == Mode::kHelper) {
+        int64_t r = 0;
+        int32_t r32 = 0;
+        if (!mHelper.call(down ? CallKind::kEditKeyDown : CallKind::kEditKeyUp, static_cast<int32_t>(c),
+                          static_cast<int64_t>(keyCode), static_cast<float>(modifiers), nullptr, 0,
+                          nullptr, r, r32, nullptr, nullptr))
+            return false;
+        return r != 0;
+    }
+    if (mMode == Mode::kInProcess && mEffect) {
+        DWORD code = 0;
+        tlsSelf = this;
+        int64_t v = sehDispatch(mEffect, op, static_cast<VstInt32>(c), static_cast<VstIntPtr>(keyCode),
+                                nullptr, static_cast<float>(modifiers), code);
+        tlsSelf = nullptr;
+        return code == 0 && v != 0;
+    }
+    return false;
 }
 
 bool BridgeComponent::viewNeedsInitialRect(int& w, int& h) { return editGetRect(w, h); }
 
 bool BridgeComponent::viewAttached(BridgePlugView* view, void* hwnd) {
     if (!view) return false;
+    ensureBackendLoaded();
     if (!mHasEditor || !mReady || mFaulted) return false;
     int w = 0, h = 0;
     editGetRect(w, h);
@@ -1867,10 +2426,21 @@ tresult PLUGIN_API BridgePlugView::removed() {
     return kResultOk;
 }
 
+tresult PLUGIN_API BridgePlugView::onKeyDown(char16 c, int16 keyCode, int16 modifiers) {
+    if (!mComp) return kResultFalse;
+    return mComp->editKey(true, c, keyCode, modifiers) ? kResultTrue : kResultFalse;
+}
+
+tresult PLUGIN_API BridgePlugView::onKeyUp(char16 c, int16 keyCode, int16 modifiers) {
+    if (!mComp) return kResultFalse;
+    return mComp->editKey(false, c, keyCode, modifiers) ? kResultTrue : kResultFalse;
+}
+
 // ---------------------------------------------------------------------------
 //  setActive / setupProcessing / canProcessSampleSize
 // ---------------------------------------------------------------------------
 tresult PLUGIN_API BridgeComponent::setActive(TBool state) {
+    if (state) ensureBackendLoaded();
     if (!mReady || mFaulted) {
         mActive = state != 0;
         return kResultOk;
@@ -1883,7 +2453,7 @@ tresult PLUGIN_API BridgeComponent::setActive(TBool state) {
         backendSetMainsChanged(true);
         mActive = true;
     } else {
-        backendSetMainsChanged(false);
+        if (mActive) backendSetMainsChanged(false);
         mActive = false;
     }
     return kResultOk;
@@ -1892,6 +2462,9 @@ tresult PLUGIN_API BridgeComponent::setActive(TBool state) {
 tresult PLUGIN_API BridgeComponent::setupProcessing(ProcessSetup& newSetup) {
     if (canProcessSampleSize(newSetup.symbolicSampleSize) != kResultTrue) return kResultFalse;
     processSetup = newSetup;
+    // First real host use: load the VST2 backend now (not during scan).
+    ensureBackendLoaded();
+    if (!mReady || mFaulted) return kResultOk;
     if (newSetup.maxSamplesPerBlock > 0) {
         const int32_t mb = std::min<int32_t>(newSetup.maxSamplesPerBlock, static_cast<int32_t>(kMaxBlockSize));
         backendSetBlockSize(mb);
@@ -1957,8 +2530,12 @@ tresult PLUGIN_API BridgeComponent::getParamValueByString(ParamID tag, TChar* st
 
 IPlugView* PLUGIN_API BridgeComponent::createView(FIDString name) {
     if (name && std::strcmp(name, ViewType::kEditor) != 0) return nullptr;
+    ensureBackendLoaded();
     if (!mHasEditor || !mReady || mFaulted) return nullptr;
-    return new BridgePlugView(this);
+    BridgePlugView* view = new BridgePlugView(this);
+    int w = 0, h = 0;
+    if (editGetRect(w, h) && w > 0 && h > 0) view->updateSize(w, h);
+    return view;
 }
 
 // ---------------------------------------------------------------------------
@@ -1996,6 +2573,7 @@ bool writeAll(IBStream* s, const void* buf, int32 n) {
 
 tresult PLUGIN_API BridgeComponent::getState(IBStream* state) {
     if (!state) return kInvalidArgument;
+    ensureBackendLoaded();
     StateHeader hdr{};
     hdr.magic = kStateMagic;
     hdr.version = kStateVersion;
@@ -2042,6 +2620,7 @@ void BridgeComponent::finishStateUpdate(const std::vector<float>& vals) {
 
 tresult PLUGIN_API BridgeComponent::setState(IBStream* state) {
     if (!state) return kInvalidArgument;
+    ensureBackendLoaded();
     StateHeader hdr{};
     if (!readExact(state, &hdr, static_cast<int32>(sizeof(hdr)))) return kResultFalse;
     if (hdr.magic != kStateMagic || hdr.version != kStateVersion || hdr.payloadBytes > kChunkCapacity)
@@ -2492,37 +3071,50 @@ bool BridgeComponent::backendProcessInProcess(ProcessData& data, bool useDouble,
 
     mOutMidiCount.store(0, std::memory_order_relaxed);
     tlsSelf = this;
+    DWORD pcode = 0;
 
     // MIDI input
-    if (!mInMidi.empty() && mInEventsBuf.size() >=
-                                  sizeof(vst2::VstInt32) + sizeof(vst2::VstIntPtr) +
-                                      sizeof(VstEvent*) * kMidiQueueCapacity) {
+    const std::size_t eventsNeed = offsetof(vst2::VstEvents, events) +
+                                   sizeof(VstEvent*) * kMidiQueueCapacity;
+    if (!mInMidi.empty() && mInEventsBuf.size() >= eventsNeed) {
         VstEvents* evs = reinterpret_cast<VstEvents*>(mInEventsBuf.data());
         evs->numEvents = static_cast<vst2::VstInt32>(mInMidi.size());
         evs->reserved = 0;
-        VstEvent** ptrArr = reinterpret_cast<VstEvent**>(mInEventsBuf.data() + sizeof(vst2::VstInt32) +
-                                                           sizeof(vst2::VstIntPtr));
+        VstEvent** ptrArr = reinterpret_cast<VstEvent**>(mInEventsBuf.data() +
+                                                           offsetof(vst2::VstEvents, events));
         for (std::size_t i = 0; i < mInMidi.size(); ++i) ptrArr[i] = reinterpret_cast<VstEvent*>(&mInMidi[i]);
-        e->dispatcher(e, vst2::effProcessEvents, 0, 0, evs, 0.0f);
+        sehDispatch(e, vst2::effProcessEvents, 0, 0, evs, 0.0f, pcode);
     }
 
-    if (useDouble && e->processDoubleReplacing) {
-        e->processDoubleReplacing(e, inPtrsD, outPtrsD, n);
-    } else if (e->processReplacing) {
-        e->processReplacing(e, inPtrsF, outPtrsF, n);
-    } else if (e->process) {
-        for (uint32_t ch = 0; ch < outs; ++ch) std::memset(outBufF(ch), 0, sizeof(float) * n);
-        e->process(e, inPtrsF, outPtrsF, n);
-    } else {
-        for (uint32_t ch = 0; ch < outs; ++ch) std::memset(outBufF(ch), 0, sizeof(float) * n);
+    if (pcode == 0) {
+        if (useDouble && e->processDoubleReplacing) {
+            sehProcessD(e, inPtrsD, outPtrsD, n, pcode);
+        } else if (e->processReplacing) {
+            sehProcessF(e, inPtrsF, outPtrsF, n, pcode);
+        } else if (e->process) {
+            // Legacy accumulating process(): VST2 expects the output buffers to
+            // start with the input signal (the plug-in adds its result to them).
+            const uint32_t copyCh = std::min<uint32_t>(std::min<uint32_t>(mNumInputs, outs), kMaxChannels);
+            for (uint32_t ch = 0; ch < copyCh; ++ch)
+                std::memcpy(outBufF(ch), inBufF(ch), sizeof(float) * static_cast<std::size_t>(n));
+            for (uint32_t ch = copyCh; ch < outs; ++ch) std::memset(outBufF(ch), 0, sizeof(float) * n);
+            sehProcessLegacy(e, inPtrsF, outPtrsF, n, pcode);
+        } else {
+            for (uint32_t ch = 0; ch < outs; ++ch) std::memset(outBufF(ch), 0, sizeof(float) * n);
+        }
     }
 
     // MIDI out collected by the callback
     const uint32_t outCount = mOutMidiCount.load(std::memory_order_relaxed);
-    if (data.outputEvents) {
+    if (data.outputEvents && pcode == 0) {
         for (uint32_t i = 0; i < outCount && i < mOutMidi.size(); ++i) appendMidiOut(data.outputEvents, mOutMidi[i]);
     }
     tlsSelf = nullptr;
+    if (pcode != 0) {
+        mFaulted = true;
+        JPB_LOG("wrapper", "in-process process crashed (SEH %s)", sehHex(pcode).c_str());
+        return false;
+    }
     return true;
 }
 
@@ -2550,7 +3142,74 @@ static void silenceVst3Outputs(ProcessData& data) {
     }
 }
 
-tresult PLUGIN_API BridgeComponent::process(ProcessData& data) {
+// ---------------------------------------------------------------------------
+//  Event list adapters used when an oversized host block is split into
+//  <= kMaxBlockSize chunks.
+// ---------------------------------------------------------------------------
+namespace {
+class InputEventSlice final : public IEventList {
+public:
+    InputEventSlice(IEventList* src, int32 start, int32 end) {
+        if (!src) return;
+        const int32 count = src->getEventCount();
+        mEvents.reserve(static_cast<std::size_t>(std::max<int32>(0, count)));
+        Event e{};
+        for (int32 i = 0; i < count; ++i) {
+            if (src->getEvent(i, e) != kResultOk) continue;
+            if (e.sampleOffset >= start && e.sampleOffset < end) {
+                e.sampleOffset -= start;
+                mEvents.push_back(e);
+            }
+        }
+    }
+    tresult PLUGIN_API queryInterface(const TUID, void** obj) override {
+        if (obj) *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef() override { return 1; }
+    uint32 PLUGIN_API release() override { return 1; }
+    int32 PLUGIN_API getEventCount() override { return static_cast<int32>(mEvents.size()); }
+    tresult PLUGIN_API getEvent(int32 index, Event& e) override {
+        if (index < 0 || index >= static_cast<int32>(mEvents.size())) return kInvalidArgument;
+        e = mEvents[static_cast<std::size_t>(index)];
+        return kResultOk;
+    }
+    tresult PLUGIN_API addEvent(Event& e) override {
+        mEvents.push_back(e);
+        return kResultOk;
+    }
+
+private:
+    std::vector<Event> mEvents;
+};
+
+class OutputEventOffset final : public IEventList {
+public:
+    OutputEventOffset(IEventList* dst, int32 offset) : mDst(dst), mOffset(offset) {}
+    tresult PLUGIN_API queryInterface(const TUID, void** obj) override {
+        if (obj) *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef() override { return 1; }
+    uint32 PLUGIN_API release() override { return 1; }
+    int32 PLUGIN_API getEventCount() override { return mDst ? mDst->getEventCount() : 0; }
+    tresult PLUGIN_API getEvent(int32 index, Event& e) override {
+        return mDst ? mDst->getEvent(index, e) : kInvalidArgument;
+    }
+    tresult PLUGIN_API addEvent(Event& e) override {
+        if (!mDst) return kResultFalse;
+        Event copy = e;
+        copy.sampleOffset += mOffset;
+        return mDst->addEvent(copy);
+    }
+
+private:
+    IEventList* mDst = nullptr;
+    int32 mOffset = 0;
+};
+}  // namespace
+
+tresult BridgeComponent::processChunk(ProcessData& data) {
     const int32 n = std::min<int32>(data.numSamples, static_cast<int32>(kMaxBlockSize));
     if (mFaulted || !mReady || n <= 0) {
         silenceVst3Outputs(data);
@@ -2580,10 +3239,285 @@ tresult PLUGIN_API BridgeComponent::process(ProcessData& data) {
     return kResultOk;
 }
 
+tresult PLUGIN_API BridgeComponent::process(ProcessData& data) {
+    if (data.numSamples <= 0) return kResultOk;
+    if (mFaulted || !mReady) {
+        silenceVst3Outputs(data);
+        return kResultOk;
+    }
+    const bool useDouble = (data.symbolicSampleSize == kSample64);
+    if (useDouble && !mUseDouble) {
+        silenceVst3Outputs(data);
+        return kResultOk;
+    }
+    if (data.numSamples <= static_cast<int32>(kMaxBlockSize)) return processChunk(data);
+
+    // ---- oversized host block (> kMaxBlockSize): process in slices --------
+    static constexpr int32 kMaxBuses = 8;
+    static constexpr int32 kMaxBusCh = 16;
+    const int32 total = data.numSamples;
+    Sample32* in32[kMaxBuses][kMaxBusCh]{};
+    Sample32* out32[kMaxBuses][kMaxBusCh]{};
+    Sample64* in64[kMaxBuses][kMaxBusCh]{};
+    Sample64* out64[kMaxBuses][kMaxBusCh]{};
+    AudioBusBuffers inB[kMaxBuses]{};
+    AudioBusBuffers outB[kMaxBuses]{};
+    const int32 nin = std::clamp<int32>(data.numInputs, 0, kMaxBuses);
+    const int32 nout = std::clamp<int32>(data.numOutputs, 0, kMaxBuses);
+
+    for (int32 off = 0; off < total; off += static_cast<int32>(kMaxBlockSize)) {
+        const int32 count = std::min<int32>(static_cast<int32>(kMaxBlockSize), total - off);
+        ProcessData slice = data;
+        slice.numSamples = count;
+        if (data.inputs && nin > 0) {
+            for (int32 b = 0; b < nin; ++b) {
+                inB[b] = data.inputs[b];
+                const int32 chs = std::clamp<int32>(data.inputs[b].numChannels, 0, kMaxBusCh);
+                if (useDouble) {
+                    for (int32 c = 0; c < chs; ++c)
+                        in64[b][c] = (data.inputs[b].channelBuffers64 && data.inputs[b].channelBuffers64[c])
+                                         ? data.inputs[b].channelBuffers64[c] + off
+                                         : nullptr;
+                    inB[b].channelBuffers64 = in64[b];
+                } else {
+                    for (int32 c = 0; c < chs; ++c)
+                        in32[b][c] = (data.inputs[b].channelBuffers32 && data.inputs[b].channelBuffers32[c])
+                                         ? data.inputs[b].channelBuffers32[c] + off
+                                         : nullptr;
+                    inB[b].channelBuffers32 = in32[b];
+                }
+            }
+            slice.inputs = inB;
+        }
+        if (data.outputs && nout > 0) {
+            for (int32 b = 0; b < nout; ++b) {
+                outB[b] = data.outputs[b];
+                const int32 chs = std::clamp<int32>(data.outputs[b].numChannels, 0, kMaxBusCh);
+                if (useDouble) {
+                    for (int32 c = 0; c < chs; ++c)
+                        out64[b][c] = (data.outputs[b].channelBuffers64 && data.outputs[b].channelBuffers64[c])
+                                          ? data.outputs[b].channelBuffers64[c] + off
+                                          : nullptr;
+                    outB[b].channelBuffers64 = out64[b];
+                } else {
+                    for (int32 c = 0; c < chs; ++c)
+                        out32[b][c] = (data.outputs[b].channelBuffers32 && data.outputs[b].channelBuffers32[c])
+                                          ? data.outputs[b].channelBuffers32[c] + off
+                                          : nullptr;
+                    outB[b].channelBuffers32 = out32[b];
+                }
+            }
+            slice.outputs = outB;
+        }
+
+        InputEventSlice inEvents(data.inputEvents, off, off + count);
+        OutputEventOffset outEvents(data.outputEvents, off);
+        slice.inputEvents = data.inputEvents ? &inEvents : nullptr;
+        slice.outputEvents = data.outputEvents ? &outEvents : nullptr;
+
+        ProcessContext pc{};
+        if (data.processContext) {
+            pc = *data.processContext;
+            pc.projectTimeSamples += off;
+            slice.processContext = &pc;
+        }
+        processChunk(slice);
+        if (mFaulted) {
+            // silence the remaining tail of the host buffer
+            if (data.outputs) {
+                for (int32 b = 0; b < nout; ++b) {
+                    const int32 chs = std::clamp<int32>(data.outputs[b].numChannels, 0, kMaxBusCh);
+                    for (int32 c = 0; c < chs; ++c) {
+                        if (useDouble && data.outputs[b].channelBuffers64 && data.outputs[b].channelBuffers64[c])
+                            std::memset(data.outputs[b].channelBuffers64[c] + off, 0, sizeof(double) * (total - off));
+                        else if (!useDouble && data.outputs[b].channelBuffers32 && data.outputs[b].channelBuffers32[c])
+                            std::memset(data.outputs[b].channelBuffers32[c] + off, 0, sizeof(float) * (total - off));
+                    }
+                }
+            }
+            break;
+        }
+    }
+    return kResultOk;
+}
+
 // ---------------------------------------------------------------------------
 //  Factory / module entry
+//
+//  Hand-rolled IPluginFactory3 rather than the SDK's CPluginFactory:
+//  CPluginFactory returns kResultFalse from getClassInfo()/getClassInfo2()
+//  once a class was registered through the Unicode overload, which makes
+//  hosts that probe those (Cubase's vst3scanner, older wrappers) skip the
+//  class entirely. This implementation answers all three v1 / v2 / Unicode
+//  queries with valid data.
 // ---------------------------------------------------------------------------
-static CPluginFactory* g_factory = nullptr;
+namespace {
+std::string toAsciiLossy(const std::string& utf8) {
+    std::string out;
+    out.reserve(utf8.size());
+    for (std::size_t i = 0; i < utf8.size();) {
+        const unsigned char c = static_cast<unsigned char>(utf8[i]);
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+        } else {
+            out.push_back('?');
+            ++i;
+            while (i < utf8.size() && (static_cast<unsigned char>(utf8[i]) & 0xC0) == 0x80) ++i;
+        }
+    }
+    return out;
+}
+
+std::string sanitizeSubCategories(const std::string& pipeSeparated) {
+    // VST3 subCategories: ASCII tokens separated by '|'. Strip anything odd.
+    std::string out;
+    for (char ch : pipeSeparated) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c == '|' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            out.push_back(ch);
+    }
+    if (out.empty()) out = "Fx";
+    if (out.size() >= PClassInfoW::kSubCategoriesSize) out.resize(PClassInfoW::kSubCategoriesSize - 1);
+    return out;
+}
+
+class BridgePluginFactory final : public IPluginFactory3 {
+public:
+    explicit BridgePluginFactory(const ModuleConfig& m) : mModule(m) {
+        const BridgeConfig& cfg = m.cfg;
+        mName = cfg.name.empty() ? std::string("JasonPark Bridge") : cfg.name;
+        mVendor = cfg.vendor.empty() ? std::string("JasonPark Audio") : cfg.vendor;
+        mVersion = cfg.version.empty() ? std::string("1.0.0") : cfg.version;
+        mSubCats = sanitizeSubCategories(cfg.category.empty() ? std::string("Fx") : cfg.category);
+
+        std::memset(&mFactoryInfo, 0, sizeof(mFactoryInfo));
+        const std::string vAscii = toAsciiLossy(mVendor);
+        std::strncpy(mFactoryInfo.vendor, vAscii.c_str(), sizeof(mFactoryInfo.vendor) - 1);
+        std::strncpy(mFactoryInfo.url, "https://github.com/realjasonpark-star",
+                     sizeof(mFactoryInfo.url) - 1);
+        mFactoryInfo.flags = PFactoryInfo::kUnicode;
+
+        copyUtf8ToChar16(mName, mName16, PClassInfo::kNameSize);
+        copyUtf8ToChar16(mVendor, mVendor16, PClassInfoW::kVendorSize);
+        copyUtf8ToChar16(mVersion, mVersion16, PClassInfoW::kVersionSize);
+        copyUtf8ToChar16(kVstVersionString, mSdk16, PClassInfoW::kVersionSize);
+        mNameAscii = toAsciiLossy(mName);
+        mVersionAscii = toAsciiLossy(mVersion);
+    }
+
+    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+        if (!obj) return kInvalidArgument;
+        if (FUnknownPrivate::iidEqual(iid, FUnknown::iid)) {
+            *obj = static_cast<IPluginFactory*>(this);
+            addRef();
+            return kResultOk;
+        }
+        if (FUnknownPrivate::iidEqual(iid, IPluginFactory::iid)) {
+            *obj = static_cast<IPluginFactory*>(this);
+            addRef();
+            return kResultOk;
+        }
+        if (FUnknownPrivate::iidEqual(iid, IPluginFactory2::iid)) {
+            *obj = static_cast<IPluginFactory2*>(this);
+            addRef();
+            return kResultOk;
+        }
+        if (FUnknownPrivate::iidEqual(iid, IPluginFactory3::iid)) {
+            *obj = static_cast<IPluginFactory3*>(this);
+            addRef();
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef() override { return ++mRefCount; }
+    uint32 PLUGIN_API release() override {
+        const uint32 r = --mRefCount;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    tresult PLUGIN_API getFactoryInfo(PFactoryInfo* info) override {
+        if (!info) return kInvalidArgument;
+        *info = mFactoryInfo;
+        return kResultOk;
+    }
+    int32 PLUGIN_API countClasses() override { return 1; }
+
+    tresult PLUGIN_API getClassInfo(int32 index, PClassInfo* info) override {
+        if (!info || index != 0) return kInvalidArgument;
+        std::memset(info, 0, sizeof(*info));
+        std::memcpy(info->cid, mModule.uid.b, 16);
+        info->cardinality = PClassInfo::kManyInstances;
+        std::strncpy(info->category, kVstAudioEffectClass, sizeof(info->category) - 1);
+        std::strncpy(info->name, mNameAscii.c_str(), sizeof(info->name) - 1);
+        return kResultOk;
+    }
+
+    tresult PLUGIN_API getClassInfo2(int32 index, PClassInfo2* info) override {
+        if (!info || index != 0) return kInvalidArgument;
+        std::memset(info, 0, sizeof(*info));
+        std::memcpy(info->cid, mModule.uid.b, 16);
+        info->cardinality = PClassInfo::kManyInstances;
+        std::strncpy(info->category, kVstAudioEffectClass, sizeof(info->category) - 1);
+        std::strncpy(info->name, mNameAscii.c_str(), sizeof(info->name) - 1);
+        info->classFlags = 0;  // single-component (non-distributable)
+        std::strncpy(info->subCategories, mSubCats.c_str(), sizeof(info->subCategories) - 1);
+        std::strncpy(info->vendor, mFactoryInfo.vendor, sizeof(info->vendor) - 1);
+        std::strncpy(info->version, mVersionAscii.c_str(), sizeof(info->version) - 1);
+        std::strncpy(info->sdkVersion, kVstVersionString, sizeof(info->sdkVersion) - 1);
+        return kResultOk;
+    }
+
+    tresult PLUGIN_API getClassInfoUnicode(int32 index, PClassInfoW* info) override {
+        if (!info || index != 0) return kInvalidArgument;
+        std::memset(info, 0, sizeof(*info));
+        std::memcpy(info->cid, mModule.uid.b, 16);
+        info->cardinality = PClassInfo::kManyInstances;
+        std::strncpy(info->category, kVstAudioEffectClass, sizeof(info->category) - 1);
+        for (int i = 0; i < PClassInfo::kNameSize; ++i) info->name[i] = mName16[i];
+        info->classFlags = 0;
+        std::strncpy(info->subCategories, mSubCats.c_str(), sizeof(info->subCategories) - 1);
+        for (int i = 0; i < PClassInfoW::kVendorSize; ++i) info->vendor[i] = mVendor16[i];
+        for (int i = 0; i < PClassInfoW::kVersionSize; ++i) {
+            info->version[i] = mVersion16[i];
+            info->sdkVersion[i] = mSdk16[i];
+        }
+        return kResultOk;
+    }
+
+    tresult PLUGIN_API createInstance(FIDString cid, FIDString _iid, void** obj) override {
+        if (!cid || !_iid || !obj) return kInvalidArgument;
+        if (std::memcmp(mModule.uid.b, cid, 16) != 0) {
+            *obj = nullptr;
+            return kNoInterface;
+        }
+        FUnknown* inst = BridgeComponent::createInstance(nullptr);
+        if (!inst) {
+            *obj = nullptr;
+            return kResultFalse;
+        }
+        const tresult r = inst->queryInterface(_iid, obj);
+        inst->release();
+        return r;
+    }
+
+    tresult PLUGIN_API setHostContext(FUnknown*) override { return kNotImplemented; }
+
+private:
+    std::atomic<uint32> mRefCount{1};
+    const ModuleConfig& mModule;
+    PFactoryInfo mFactoryInfo{};
+    std::string mName, mVendor, mVersion, mSubCats, mNameAscii, mVersionAscii;
+    char16 mName16[PClassInfo::kNameSize]{};
+    char16 mVendor16[PClassInfoW::kVendorSize]{};
+    char16 mVersion16[PClassInfoW::kVersionSize]{};
+    char16 mSdk16[PClassInfoW::kVersionSize]{};
+};
+}  // namespace
+
+static IPluginFactory3* g_factory = nullptr;
 
 extern "C" SMTG_EXPORT_SYMBOL IPluginFactory* PLUGIN_API GetPluginFactory() {
     if (g_factory) {
@@ -2593,37 +3527,10 @@ extern "C" SMTG_EXPORT_SYMBOL IPluginFactory* PLUGIN_API GetPluginFactory() {
     ensureModuleConfig();
     const ModuleConfig& m = g_module;
 
-    PFactoryInfo info(m.loaded ? m.cfg.vendor.c_str() : "JasonPark Audio",
-                      "https://github.com/realjasonpark-star", "", PFactoryInfo::kUnicode);
-    g_factory = new CPluginFactory(info);
-
-    char16 name16[PClassInfo::kNameSize]{};
-    char16 vendor16[PClassInfoW::kVendorSize]{};
-    char16 version16[PClassInfoW::kVersionSize]{};
-    char16 sdk16[PClassInfoW::kVersionSize]{};
-    copyUtf8ToChar16(m.cfg.name.empty() ? "JasonPark Bridge" : m.cfg.name, name16, PClassInfo::kNameSize);
-    copyUtf8ToChar16(m.cfg.vendor.empty() ? "JasonPark Audio" : m.cfg.vendor, vendor16, PClassInfoW::kVendorSize);
-    copyUtf8ToChar16(m.cfg.version.empty() ? "1.0.0" : m.cfg.version, version16, PClassInfoW::kVersionSize);
-    copyUtf8ToChar16(kVstVersionString, sdk16, PClassInfoW::kVersionSize);
-
-    std::string subCats = m.cfg.category.empty() ? std::string("Fx") : m.cfg.category;
-    for (char& c : subCats) {
-        if (c == '|') c = '|';  // VST3 subCategories use '|' as separator
-    }
-
-    PClassInfoW ci{};
-    std::memcpy(ci.cid, m.uid.b, 16);
-    ci.cardinality = PClassInfo::kManyInstances;
-    std::strncpy(ci.category, kVstAudioEffectClass, PClassInfo::kCategorySize - 1);
-    for (int i = 0; i < PClassInfo::kNameSize; ++i) ci.name[i] = name16[i];
-    ci.classFlags = 0;  // single-component plug-in (non-distributable)
-    std::strncpy(ci.subCategories, subCats.c_str(), PClassInfoW::kSubCategoriesSize - 1);
-    for (int i = 0; i < PClassInfoW::kVendorSize; ++i) ci.vendor[i] = vendor16[i];
-    for (int i = 0; i < PClassInfoW::kVersionSize; ++i) {
-        ci.version[i] = version16[i];
-        ci.sdkVersion[i] = sdk16[i];
-    }
-    g_factory->registerClass(&ci, &BridgeComponent::createInstance, nullptr);
+    g_factory = new BridgePluginFactory(m);
+    JPB_LOG("factory", "GetPluginFactory -> name=\"%s\" vendor=\"%s\" uid=%s subCats=\"%s\" config=%s",
+            m.cfg.name.c_str(), m.cfg.vendor.c_str(), fuidToHex(m.uid).c_str(),
+            m.cfg.category.c_str(), m.configSource);
     return g_factory;
 }
 

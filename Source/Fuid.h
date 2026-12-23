@@ -28,13 +28,22 @@ struct Fuid16 {
 
 // 128-bit deterministic hash: two independent 64-bit FNV-1a lanes with
 // splitmix64 finalisation, written big-endian into the FUID bytes.
+// Scheme key: "JPB-FUID-v2".
 Fuid16 hashFuid128(std::string_view text);
 
 // Stable FUID for a bridged plug-in. Depends on the plug-in's name, vendor,
-// VST2 uniqueID (and the file stem only when no uniqueID exists). The DLL
-// folder is deliberately excluded so moving the plug-in keeps the same ID.
+// VST2 uniqueID, architecture, and (only when no uniqueID exists) the file
+// stem. The DLL folder is deliberately excluded so moving the plug-in keeps
+// the same ID. `arch` ("x86" / "x64") is included so the 32-bit and 64-bit
+// build of the same VST2 DLL do not collide into one VST3 class ID (Cubase
+// hides duplicates that share a CID).
 Fuid16 makePluginFuid(std::string_view name, std::string_view vendor, int32_t vst2UniqueId,
-                      std::string_view dllPath);
+                      std::string_view dllPath, std::string_view arch = {});
+
+// Fallback FUID when a .vst3 file has no embedded/adjacent config. Hashes the
+// full module path (file name included) so flat-layout modules in the same
+// output folder still get distinct IDs.
+Fuid16 makeFallbackFuid(std::string_view moduleFilePathUtf8);
 
 // Derives the companion (controller / auxiliary) FUID from a plug-in FUID.
 Fuid16 makeDerivedFuid(const Fuid16& base, std::string_view purpose);
