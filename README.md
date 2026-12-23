@@ -1,4 +1,4 @@
-# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지 (v1.2.1)
+# JasonPark Bridge — 32/64비트 VST2 → VST3.8 브릿지 (v1.2.2)
 
 Windows 전용 VST2(2.4) 브릿지 유틸리티입니다. 32비트(x86) 또는 64비트(x64) VST2 `.dll`을
 **VST 3.8.0(64비트) 단일 파일 `.vst3`** 로 감싸서 최신 DAW(Cubase 13+ 등)에서 불러올 수 있게 합니다.
@@ -228,6 +228,30 @@ Cubase 본체가 `0xC0000005`(DEP 실행 위반, `RIP=0` 또는 해제된 힙 �
   먼저 응답하도록 했습니다(에디터 초기화가 느린 플러그인이 브릿지 전체를 `faulted`로 만들지 않도록).
 - **중요**: 래퍼와 헬퍼 바이너리가 함께 바뀌었으므로 새 zip의 **Builder로 `.vst3`를 다시 생성**하고
   같은 폴더의 `JasonParkBridgeHelper32.exe`도 새것으로 교체해야 합니다.
+
+## 6-C. x86 에디터 검은 화면 수정 (v1.2.2 — 32/64비트 크로스프로세스 UI 임베딩)
+
+Cubase 13에서 32비트 `Sylenth1`/`Memorymoon`이 크래시 없이 로드되고 창 크기·파라미터까지 맞게 떴지만
+**창 내부가 완전히 검은색**으로 나오던 문제의 수정입니다.
+
+- **원인**: 헬퍼 GUI 스레드가 64비트 Cubase의 `HWND`를 그대로 32비트 플러그인의 `effEditOpen(parent)`에 넘겨
+  플러그인 창을 **다른 프로세스/스레드의 창 자식으로 직접 생성**했습니다. 호스트 슬롯 창(검은 배경)이 매 페인트마다
+  덮어쓰고, 헬퍼 쪽에서는 창 표시·리사이즈·강제 리페인트가 전혀 없었습니다. 게다가 `effEditTop`을 보내지 않았습니다
+  (SynthEdit 기반 `Memorymoon` 등은 `effEditTop`에서 UI를 실제로 표시/레이아웃함).
+- **수정(정석 브릿지 패턴: jBridge/OpenMPT/BitBridge와 동일)**:
+  1. 헬퍼 GUI 스레드가 **자기 프로세스 소유의 숨은 `WS_POPUP` 컨테이너 창**(`JasonParkBridgeEditorHost`)을 만들고
+     그 안에서 `effEditOpen(container)`을 호출합니다(플러그인 UI가 같은 프로세스/스레드의 자식 창으로 생성).
+  2. `WS_POPUP` 제거 → `WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN`로 변경(**`SetParent` 전에**) →
+     `SetParent(container, host)` → `SetWindowPos(..., SWP_FRAMECHANGED | SWP_SHOWWINDOW)` → 자식 창 정규화/표시·
+     `RedrawWindow(RDW_ALLCHILDREN | RDW_UPDATENOW)` → `effEditTop` → `effEditIdle`.
+  3. 컨테이너는 배경 브러시로 지우지 않고(`WM_ERASEBKGND` → 1), `WM_SIZE`에서 플러그인 자식 창을 클라이언트에 맞춥니다.
+  4. 컨테이너 DPI 인식 컨텍스트를 호스트 창과 일치시켜(Windows 10 1703+ 크로스프로세스 `SetParent`의 강제 리셋 방지).
+  5. 래퍼: 호스트 슬롯 창에 `WS_CLIPCHILDREN`을 보장하고, `attached` 후 호스트 쪽에서 `RedrawWindow`로 리페인트.
+     `IPlugView::onSize`를 무시하던 것을 `CallKind::kEditResize`로 헬퍼 컨테이너에 전달하도록 수정.
+  6. 필수: `attached` 호스트 창 정보, 컨테이너 생성/스타일/`SetParent` 결과·`GetLastError`, `effEditOpen` 전후 자식 창
+     (`EnumChildWindows`) 스타일·크기·가시성, 1초간 GUI 메시지 카운트(`WM_PAINT` 수신 여부)를 `bridge.log`에 기록합니다.
+- **프로토콜**: `CallKind::kEditResize = 42` 추가만 있고 `SharedState` 레이아웃(877,824바이트)은 동일합니다.
+- **중요**: 새 zip의 Builder로 `.vst3` 재생성 + 같은 폴더 `JasonParkBridgeHelper32.exe` 교체 후 Cubase에서 확인.
 
 ## 7. 호환성 수정 요약 (v1.1)
 

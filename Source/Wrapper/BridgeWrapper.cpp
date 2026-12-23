@@ -931,11 +931,7 @@ public:
         *size = mRect;
         return kResultOk;
     }
-    tresult PLUGIN_API onSize(ViewRect* newSize) override {
-        if (!newSize) return kInvalidArgument;
-        mRect = *newSize;
-        return kResultOk;
-    }
+    tresult PLUGIN_API onSize(ViewRect* newSize) override;
     tresult PLUGIN_API onFocus(TBool) override { return kResultFalse; }
     tresult PLUGIN_API setFrame(IPlugFrame* frame) override {
         if (mFrame) mFrame->release();
@@ -1032,6 +1028,7 @@ public:
     VstIntPtr handleAudioMaster(VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt);
     bool viewAttached(BridgePlugView* view, void* hwnd);
     void viewRemoved(BridgePlugView* view);
+    void viewResized(int w, int h);
     bool viewNeedsInitialRect(int& w, int& h);
     bool editKey(bool down, char16 c, int16 keyCode, int16 modifiers);
     // Called from host UI-thread entry points (createView / IPlugView methods).
@@ -2561,10 +2558,13 @@ bool BridgeComponent::editOpen(void* parent) {
     if (mMode == Mode::kHelper) {
         int64_t r = 0;
         int32_t r32 = 0;
-        if (!mHelper.call(CallKind::kEditOpen, 0, static_cast<int64_t>(reinterpret_cast<intptr_t>(parent)),
-                          0.0f, nullptr, 0, nullptr, r, r32, nullptr, nullptr))
-            return false;
-        return r != 0;
+        std::string reply;
+        const bool called = mHelper.call(CallKind::kEditOpen, 0,
+                                         static_cast<int64_t>(reinterpret_cast<intptr_t>(parent)),
+                                         0.0f, nullptr, 0, nullptr, r, r32, &reply, nullptr);
+        JPB_LOG("wrapper", "editOpen: parent=%p called=%d result=%lld reply=%s", parent,
+                called ? 1 : 0, static_cast<long long>(r), reply.c_str());
+        return called && r != 0;
     }
     if (mMode == Mode::kInProcess && mEffect) {
         DWORD code = 0;
@@ -2619,6 +2619,69 @@ bool BridgeComponent::editKey(bool down, char16 c, int16 keyCode, int16 modifier
 
 bool BridgeComponent::viewNeedsInitialRect(int& w, int& h) { return editGetRect(w, h); }
 
+// ---------------------------------------------------------------------------
+//  Host window diagnostics / preparation (runs on the host UI thread)
+// ---------------------------------------------------------------------------
+static std::string hwndClassUtf8(HWND h) {
+    wchar_t cls[128]{};
+    if (h && GetClassNameW(h, cls, 127) > 0) return wideToUtf8(cls);
+    return {};
+}
+
+static void logHostWindow(const char* tag, HWND h) {
+    if (!h) {
+        JPB_LOG("wrapper", "%s hwnd=(null)", tag);
+        return;
+    }
+    const BOOL valid = IsWindow(h);
+    RECT wr{}, cr{};
+    if (valid) {
+        GetWindowRect(h, &wr);
+        GetClientRect(h, &cr);
+    }
+    const LONG_PTR st = valid ? GetWindowLongPtrW(h, GWL_STYLE) : 0;
+    const LONG_PTR ex = valid ? GetWindowLongPtrW(h, GWL_EXSTYLE) : 0;
+    DWORD pid = 0;
+    const DWORD tid = valid ? GetWindowThreadProcessId(h, &pid) : 0;
+    JPB_LOG("wrapper",
+            "%s hwnd=%p valid=%d vis=%d class=\"%s\" pid=%lu tid=%lu parent=%p style=0x%llX "
+            "exstyle=0x%llX wrect=(%ld,%ld,%ld,%ld) crect=%dx%d",
+            tag, static_cast<void*>(h), valid ? 1 : 0, valid && IsWindowVisible(h) ? 1 : 0,
+            hwndClassUtf8(h).c_str(), static_cast<unsigned long>(pid),
+            static_cast<unsigned long>(tid), static_cast<void*>(valid ? GetParent(h) : nullptr),
+            static_cast<unsigned long long>(static_cast<ULONG_PTR>(st)),
+            static_cast<unsigned long long>(static_cast<ULONG_PTR>(ex)), wr.left, wr.top, wr.right,
+            wr.bottom, static_cast<int>(cr.right - cr.left), static_cast<int>(cr.bottom - cr.top));
+}
+
+// Host slot windows must clip their child windows when the host repaints;
+// otherwise the host's background erase paints over the embedded editor again.
+static void ensureHostClipsChildren(HWND h) {
+    if (!h || !IsWindow(h)) return;
+    const LONG_PTR st = GetWindowLongPtrW(h, GWL_STYLE);
+    if (st & WS_CLIPCHILDREN) return;
+    const LONG_PTR newSt = st | static_cast<LONG_PTR>(WS_CLIPCHILDREN);
+    SetWindowLongPtrW(h, GWL_STYLE, newSt);
+    SetWindowPos(h, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    JPB_LOG("wrapper", "attached: host hwnd=%p added WS_CLIPCHILDREN (style 0x%llX -> 0x%llX)",
+            static_cast<void*>(h), static_cast<unsigned long long>(static_cast<ULONG_PTR>(st)),
+            static_cast<unsigned long long>(static_cast<ULONG_PTR>(newSt)));
+}
+
+void BridgeComponent::viewResized(int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    if (mMode != Mode::kHelper || !mHelper.shm) return;
+    if ((load32(mHelper.shm->gui.flags, std::memory_order_acquire) & kGuiEditorOpen) == 0) return;
+    int64_t r = 0;
+    int32_t r32 = 0;
+    std::string reply;
+    const bool called = mHelper.call(CallKind::kEditResize, w, h, 0.0f, nullptr, 0, nullptr, r, r32,
+                                     &reply, nullptr);
+    JPB_LOG("wrapper", "onSize %dx%d -> helper container (called=%d ok=%lld reply=%s)", w, h,
+            called ? 1 : 0, static_cast<long long>(r), reply.c_str());
+}
+
 bool BridgeComponent::viewAttached(BridgePlugView* view, void* hwnd) {
     if (!view) return false;
     onUiThreadCall();
@@ -2631,6 +2694,11 @@ bool BridgeComponent::viewAttached(BridgePlugView* view, void* hwnd) {
     int w = 0, h = 0;
     editGetRect(w, h);
     view->updateSize(w, h);
+    HWND host = reinterpret_cast<HWND>(hwnd);
+    if (mMode == Mode::kHelper) {
+        logHostWindow("attached: host before", host);
+        ensureHostClipsChildren(host);
+    }
     const bool opened = editOpen(hwnd);
     JPB_LOG("wrapper", "attached: hwnd=%p rect=%dx%d editOpen=%d", hwnd, w, h, opened ? 1 : 0);
     if (!opened) return false;
@@ -2647,6 +2715,14 @@ bool BridgeComponent::viewAttached(BridgePlugView* view, void* hwnd) {
     if (view->frame()) {
         ViewRect r{0, 0, w, h};
         view->frame()->resizeView(view, &r);
+    }
+    if (mMode == Mode::kHelper) {
+        logHostWindow("attached: host after", host);
+        if (host && IsWindow(host)) {
+            // Force a repaint of the host slot and its cross-process child
+            // editor (same trick as OpenMPT's bridged VST editor).
+            RedrawWindow(host, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
     }
     return true;
 }
@@ -2689,6 +2765,15 @@ tresult PLUGIN_API BridgePlugView::removed() {
 tresult PLUGIN_API BridgePlugView::onKeyDown(char16 c, int16 keyCode, int16 modifiers) {
     if (!mComp) return kResultFalse;
     return mComp->editKey(true, c, keyCode, modifiers) ? kResultTrue : kResultFalse;
+}
+
+tresult PLUGIN_API BridgePlugView::onSize(ViewRect* newSize) {
+    if (!newSize) return kInvalidArgument;
+    mRect = *newSize;
+    const int w = static_cast<int>(newSize->right - newSize->left);
+    const int h = static_cast<int>(newSize->bottom - newSize->top);
+    if (mComp && w > 0 && h > 0) mComp->viewResized(w, h);
+    return kResultOk;
 }
 
 tresult PLUGIN_API BridgePlugView::onKeyUp(char16 c, int16 keyCode, int16 modifiers) {

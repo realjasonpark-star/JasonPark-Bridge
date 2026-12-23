@@ -103,6 +103,13 @@ static void testProtocolAbi() {
     CHECK_EQ(sizeof(ParamChangeSlot), std::size_t{16});
     CHECK_EQ(kProtocolMagic, 0x4A504231u);
     CHECK_EQ(kProtocolVersion, 0x00010001u);
+    // v1.2.2: editor resize RPC is appended to CallKind (no layout change)
+    CHECK_EQ(static_cast<uint32_t>(CallKind::kEditOpen), std::uint32_t{31});
+    CHECK_EQ(static_cast<uint32_t>(CallKind::kEditKeyUp), std::uint32_t{41});
+    CHECK_EQ(static_cast<uint32_t>(CallKind::kEditResize), std::uint32_t{42});
+    CHECK_EQ(static_cast<uint32_t>(CallKind::kEditResize) ==
+                 static_cast<uint32_t>(CallKind::kEditIdle),
+             false);
     // sanity: these are the same values the x86/x64 static_asserts demand
     static_assert(sizeof(SharedState) == 877824, "SharedState size");
     static_assert(offsetof(SharedState, audioBufs) == 91264, "audioBufs offset");
@@ -143,6 +150,7 @@ static void testVst2Abi() {
     CHECK_EQ(effEditOpen, 14);
     CHECK_EQ(effEditClose, 15);
     CHECK_EQ(effEditIdle, 19);
+    CHECK_EQ(effEditTop, 20);
     CHECK_EQ(effGetChunk, 23);
     CHECK_EQ(effSetChunk, 24);
     CHECK_EQ(effProcessEvents, 25);

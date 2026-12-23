@@ -162,8 +162,20 @@ struct HelperContext {
     std::wstring dllPath;
     std::string dllDirAnsi;
 
-    std::atomic<int> guiCommand{0};  // 0 none, 1 open, 2 close, 3 idle, 4 quit
+    std::atomic<int> guiCommand{0};  // 0 none, 1 open, 2 close, 3 idle, 4 quit, 5 resize
     HWND guiParentHwnd = nullptr;
+    HWND guiContainer = nullptr;     // helper-owned editor host window (GUI thread only)
+    HWND guiHostHwnd = nullptr;      // host HWND the container is embedded in
+    int32_t guiResizeW = 0;          // kGuiCmdResize request (set before signalling)
+    int32_t guiResizeH = 0;
+    uint64_t guiMsgCount = 0;        // diagnostics (GUI thread only)
+    uint64_t guiPaintCount = 0;
+    uint64_t guiEraseCount = 0;
+    uint64_t guiShowCount = 0;
+    uint64_t guiSizeCount = 0;
+    bool guiLoggedFirstPaint = false;
+    bool guiLoggedStats = false;
+    ULONGLONG guiOpenTick = 0;
     std::atomic<uint32_t> guiResult{0};
     std::atomic<int32_t> guiRectTop{0};
     std::atomic<int32_t> guiRectLeft{0};
@@ -191,6 +203,7 @@ constexpr int kGuiCmdOpen = 1;
 constexpr int kGuiCmdClose = 2;
 constexpr int kGuiCmdIdle = 3;
 constexpr int kGuiCmdQuit = 4;
+constexpr int kGuiCmdResize = 5;
 
 // ---------------------------------------------------------------------------
 //  audioMaster callback (helper side)
@@ -1124,6 +1137,330 @@ inline void guiThreadCrash(HelperContext& ctx, DWORD code) {
     fetchOr32(ctx.shm->header.status, kStEditorFault, std::memory_order_acq_rel);
 }
 
+// ---------------------------------------------------------------------------
+//  Cross-process editor embedding
+//
+//  A 32-bit VST2 editor must NOT be created directly inside the 64-bit host's
+//  HWND (effEditOpen with a foreign-process parent). Windows technically
+//  allows the cross-process parent/child link, but the host's slot window
+//  (painted black by Cubase) then covers/outlives the helper-owned child:
+//  the editor gets never shown or repainted -> the classic right-sized "black
+//  rectangle" every 32->64-bit VST bridge hits (jBridge / OpenMPT / BitBridge
+//  all use the same workaround).
+//
+//  Canonical pattern used here:
+//    1. The helper creates its own hidden borderless top-level window
+//       (same process/thread as the plug-in).
+//    2. effEditOpen(container): the editor creates its UI inside our window,
+//       so its parent, DC and clipping regions are in-process.
+//    3. Convert WS_POPUP -> WS_CHILD (before SetParent!), SetParent(container,
+//       host), SetWindowPos(SWP_FRAMECHANGED | SWP_SHOWWINDOW), show/redraw the
+//       container and its children, then effEditTop + effEditIdle (SynthEdit
+//       plug-ins such as Memorymoon actually show their UI on effEditTop).
+//    4. kGuiCmdClose detaches the container from the host BEFORE destroying it.
+// ---------------------------------------------------------------------------
+constexpr wchar_t kEditorContainerClass[] = L"JasonParkBridgeEditorHost";
+
+inline LRESULT CALLBACK editorContainerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            // The editor paints every pixel of its own UI. Never erase with a
+            // background brush (that is what turned the slot solid black).
+            return 1;
+        case WM_SIZE: {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int w = static_cast<int>(rc.right - rc.left);
+            const int h = static_cast<int>(rc.bottom - rc.top);
+            for (HWND c = GetWindow(hwnd, GW_CHILD); c;) {
+                HWND next = GetWindow(c, GW_HWNDNEXT);
+                if (GetParent(c) == hwnd && (GetWindowLongPtrW(c, GWL_STYLE) & WS_CHILD)) {
+                    SetWindowPos(c, nullptr, 0, 0, w, h,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                }
+                c = next;
+            }
+            return 0;
+        }
+        case WM_SETFOCUS: {
+            HWND c = GetWindow(hwnd, GW_CHILD);
+            if (c && (GetWindowLongPtrW(c, GWL_STYLE) & WS_CHILD)) SetFocus(c);
+            return 0;
+        }
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+inline bool ensureEditorContainerClass() {
+    static bool registered = false;
+    static bool failed = false;
+    if (registered) return true;
+    if (failed) return false;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = 0;
+    wc.lpfnWndProc = &editorContainerWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;  // no erase brush: the plug-in paints its UI
+    wc.lpszClassName = kEditorContainerClass;
+    if (RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        registered = true;
+        return true;
+    }
+    JPB_HLOG("gui: RegisterClassExW(container) failed err=%lu",
+             static_cast<unsigned long>(GetLastError()));
+    failed = true;
+    return false;
+}
+
+using GetWindowDpiAwarenessContextProc = HANDLE(WINAPI*)(HWND);
+using SetThreadDpiAwarenessContextProc = HANDLE(WINAPI*)(HANDLE);
+
+// Match the helper GUI thread's DPI awareness to the host window BEFORE the
+// container is created. On Windows 10 1703+ a cross-process SetParent between
+// different DPI awareness modes forcibly resets the child window's process
+// (and scales the UI), which is another source of mis-sized / unpainted UIs.
+inline void matchThreadDpiToHost(HWND host) {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return;
+    FARPROC rawGet = GetProcAddress(user32, "GetWindowDpiAwarenessContext");
+    FARPROC rawSet = GetProcAddress(user32, "SetThreadDpiAwarenessContext");
+    GetWindowDpiAwarenessContextProc getCtx = nullptr;
+    SetThreadDpiAwarenessContextProc setCtx = nullptr;
+    if (rawGet) std::memcpy(&getCtx, &rawGet, sizeof(getCtx));
+    if (rawSet) std::memcpy(&setCtx, &rawSet, sizeof(setCtx));
+    if (!setCtx) return;
+    HANDLE target = reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4));  // PER_MONITOR_AWARE_V2
+    if (host && IsWindow(host) && getCtx) {
+        HANDLE hostCtx = getCtx(host);
+        if (hostCtx) {
+            target = hostCtx;
+            JPB_HLOG("gui: host window DPI awareness context=%p", hostCtx);
+        }
+    }
+    setCtx(target);
+}
+
+inline std::string windowClassUtf8(HWND h) {
+    wchar_t cls[128]{};
+    if (h && GetClassNameW(h, cls, 127) > 0) return wideToUtf8(cls);
+    return {};
+}
+
+inline void logWindowInfo(const char* tag, HWND h) {
+    if (!h) {
+        JPB_HLOG("%s hwnd=(null)", tag);
+        return;
+    }
+    const BOOL valid = IsWindow(h);
+    RECT wr{}, cr{};
+    if (valid) {
+        GetWindowRect(h, &wr);
+        GetClientRect(h, &cr);
+    }
+    const LONG_PTR st = valid ? GetWindowLongPtrW(h, GWL_STYLE) : 0;
+    const LONG_PTR ex = valid ? GetWindowLongPtrW(h, GWL_EXSTYLE) : 0;
+    HWND parent = valid ? GetParent(h) : nullptr;
+    DWORD pid = 0;
+    const DWORD tid = valid ? GetWindowThreadProcessId(h, &pid) : 0;
+    JPB_HLOG("%s hwnd=%p valid=%d vis=%d class=\"%s\" pid=%lu tid=%lu parent=%p style=0x%llX "
+             "exstyle=0x%llX wrect=(%ld,%ld,%ld,%ld) crect=%dx%d",
+             tag, static_cast<void*>(h), valid ? 1 : 0,
+             valid && IsWindowVisible(h) ? 1 : 0, windowClassUtf8(h).c_str(),
+             static_cast<unsigned long>(pid), static_cast<unsigned long>(tid),
+             static_cast<void*>(parent),
+             static_cast<unsigned long long>(static_cast<ULONG_PTR>(st)),
+             static_cast<unsigned long long>(static_cast<ULONG_PTR>(ex)), wr.left, wr.top, wr.right,
+             wr.bottom, static_cast<int>(cr.right - cr.left), static_cast<int>(cr.bottom - cr.top));
+}
+
+struct ChildLogCtx {
+    int maxChildren;
+    int count;
+    HWND container;
+};
+
+inline BOOL CALLBACK logChildProc(HWND child, LPARAM lp) {
+    ChildLogCtx* c = reinterpret_cast<ChildLogCtx*>(lp);
+    if (!c) return FALSE;
+    ++c->count;
+    if (c->count <= c->maxChildren) {
+        RECT wr{}, cr{};
+        GetWindowRect(child, &wr);
+        GetClientRect(child, &cr);
+        const LONG_PTR st = GetWindowLongPtrW(child, GWL_STYLE);
+        const LONG_PTR ex = GetWindowLongPtrW(child, GWL_EXSTYLE);
+        JPB_HLOG("gui: child[%d] hwnd=%p class=\"%s\" direct=%d vis=%d style=0x%llX exstyle=0x%llX "
+                 "wrect=(%ld,%ld,%ld,%ld) crect=%dx%d",
+                 c->count - 1, static_cast<void*>(child), windowClassUtf8(child).c_str(),
+                 GetParent(child) == c->container ? 1 : 0, IsWindowVisible(child) ? 1 : 0,
+                 static_cast<unsigned long long>(static_cast<ULONG_PTR>(st)),
+                 static_cast<unsigned long long>(static_cast<ULONG_PTR>(ex)), wr.left, wr.top,
+                 wr.right, wr.bottom, static_cast<int>(cr.right - cr.left),
+                 static_cast<int>(cr.bottom - cr.top));
+    }
+    return TRUE;
+}
+
+inline int logChildWindows(const char* tag, HWND root, int maxChildren) {
+    ChildLogCtx c{maxChildren, 0, root};
+    if (root && IsWindow(root)) EnumChildWindows(root, &logChildProc, reinterpret_cast<LPARAM>(&c));
+    JPB_HLOG("%s root=%p childCount=%d", tag, static_cast<void*>(root), c.count);
+    return c.count;
+}
+
+// Some old VST2 editors (SynthEdit / VSTGUI 3.x) create their window as a
+// popup or forget WS_VISIBLE. Normalise every direct child of the container
+// so it becomes a visible child filling the container, then force a repaint.
+inline void normalizePluginChildWindows(HWND container, int w, int h) {
+    int idx = 0;
+    HWND child = GetWindow(container, GW_CHILD);
+    while (child) {
+        HWND next = GetWindow(child, GW_HWNDNEXT);  // capture before any change
+        if (GetParent(child) == container) {
+            LONG_PTR st = GetWindowLongPtrW(child, GWL_STYLE);
+            const bool wasPopup = (st & WS_POPUP) != 0 && (st & WS_CHILD) == 0;
+            if (wasPopup) {
+                st = (st & ~static_cast<LONG_PTR>(WS_POPUP)) |
+                     static_cast<LONG_PTR>(WS_CHILD | WS_VISIBLE);
+                SetWindowLongPtrW(child, GWL_STYLE, st);
+                JPB_HLOG("gui: child[%d] popup -> WS_CHILD (hwnd=%p)", idx,
+                         static_cast<void*>(child));
+            } else if ((st & WS_VISIBLE) == 0) {
+                st |= static_cast<LONG_PTR>(WS_VISIBLE);
+                SetWindowLongPtrW(child, GWL_STYLE, st);
+                JPB_HLOG("gui: child[%d] added WS_VISIBLE (hwnd=%p)", idx,
+                         static_cast<void*>(child));
+            }
+            RECT cr{};
+            GetClientRect(child, &cr);
+            const int cw = static_cast<int>(cr.right - cr.left);
+            const int ch = static_cast<int>(cr.bottom - cr.top);
+            if (wasPopup || cw <= 0 || ch <= 0) {
+                SetWindowPos(child, nullptr, 0, 0, w, h,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+            ShowWindow(child, SW_SHOWNA);
+            RedrawWindow(child, nullptr, nullptr,
+                         RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
+            UpdateWindow(child);
+            ++idx;
+        }
+        child = next;
+    }
+}
+
+inline bool embedContainerInHost(HWND container, HWND host, int w, int h) {
+    if (!container || !host || !IsWindow(container) || !IsWindow(host)) return false;
+
+    // 1) WS_POPUP -> WS_CHILD BEFORE SetParent (SetParent does not touch styles).
+    const LONG_PTR kChildStyle =
+        static_cast<LONG_PTR>(WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+    const LONG_PTR kDropStyle =
+        static_cast<LONG_PTR>(WS_POPUP) | static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME |
+                                                              WS_SYSMENU | WS_MINIMIZEBOX |
+                                                              WS_MAXIMIZEBOX);
+    LONG_PTR st = GetWindowLongPtrW(container, GWL_STYLE);
+    st = (st & ~kDropStyle) | kChildStyle;
+    SetLastError(0);
+    const LONG_PTR prevSt = SetWindowLongPtrW(container, GWL_STYLE, st);
+    const DWORD stErr = GetLastError();
+    const LONG_PTR kDropEx = static_cast<LONG_PTR>(WS_EX_APPWINDOW) |
+                             static_cast<LONG_PTR>(WS_EX_TOOLWINDOW | WS_EX_WINDOWEDGE |
+                                                   WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME);
+    LONG_PTR ex = GetWindowLongPtrW(container, GWL_EXSTYLE);
+    ex &= ~kDropEx;
+    SetWindowLongPtrW(container, GWL_EXSTYLE, ex);
+    JPB_HLOG("gui: embed style prev=0x%llX err=%lu -> style=0x%llX exstyle=0x%llX",
+             static_cast<unsigned long long>(static_cast<ULONG_PTR>(prevSt)),
+             static_cast<unsigned long>(stErr),
+             static_cast<unsigned long long>(static_cast<ULONG_PTR>(st)),
+             static_cast<unsigned long long>(static_cast<ULONG_PTR>(ex)));
+
+    // 2) Pre-size while still top-level, then reparent into the host window.
+    SetLastError(0);
+    BOOL posOk = SetWindowPos(container, nullptr, 0, 0, w, h,
+                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    const DWORD posErr = GetLastError();
+    SetLastError(0);
+    HWND prevParent = SetParent(container, host);
+    const DWORD parentErr = GetLastError();
+    JPB_HLOG("gui: SetWindowPos(pre) ok=%d err=%lu | SetParent(container=%p, host=%p) prev=%p err=%lu",
+             posOk ? 1 : 0, static_cast<unsigned long>(posErr), static_cast<void*>(container),
+             static_cast<void*>(host), static_cast<void*>(prevParent),
+             static_cast<unsigned long>(parentErr));
+    if (!prevParent && parentErr != 0) {
+        JPB_HLOG("gui: SetParent(container -> host) failed err=%lu",
+                 static_cast<unsigned long>(parentErr));
+        return false;
+    }
+
+    // 3) Apply the frame change, show the container, fit/redraw the plug-in UI.
+    SetLastError(0);
+    posOk = SetWindowPos(container, HWND_TOP, 0, 0, w, h,
+                         SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    const DWORD embedErr = GetLastError();
+    ShowWindow(container, SW_SHOWNA);
+    normalizePluginChildWindows(container, w, h);
+    RedrawWindow(container, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
+    UpdateWindow(container);
+    JPB_HLOG("gui: embedded container=%p parent=%p posOk=%d err=%lu size=%dx%d",
+             static_cast<void*>(container), static_cast<void*>(GetParent(container)), posOk ? 1 : 0,
+             static_cast<unsigned long>(embedErr), w, h);
+    return true;
+}
+
+inline void destroyEditorContainer(HelperContext& ctx) {
+    HWND c = ctx.guiContainer;
+    ctx.guiContainer = nullptr;
+    ctx.guiHostHwnd = nullptr;
+    if (!c || !IsWindow(c)) return;
+    ShowWindow(c, SW_HIDE);
+    HWND hostParent = GetParent(c);
+    if (hostParent) {
+        // Disconnect the cross-process parent link before destroying the window
+        // (avoids cross-process destroy/wait hangs).
+        SetLastError(0);
+        HWND prev = SetParent(c, nullptr);
+        JPB_HLOG("gui: detach container=%p from host=%p prev=%p err=%lu", static_cast<void*>(c),
+                 static_cast<void*>(hostParent), static_cast<void*>(prev),
+                 static_cast<unsigned long>(GetLastError()));
+        LONG_PTR st = GetWindowLongPtrW(c, GWL_STYLE);
+        st &= ~static_cast<LONG_PTR>(WS_CHILD | WS_VISIBLE);
+        st |= static_cast<LONG_PTR>(WS_POPUP);
+        SetWindowLongPtrW(c, GWL_STYLE, st);
+    }
+    DestroyWindow(c);
+    JPB_HLOG("gui: container destroyed %p", static_cast<void*>(c));
+}
+
+inline void pumpGuiMessages(HelperContext& ctx) {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        ++ctx.guiMsgCount;
+        switch (msg.message) {
+            case WM_PAINT:
+                ++ctx.guiPaintCount;
+                if (!ctx.guiLoggedFirstPaint && ctx.guiOpenTick != 0) {
+                    ctx.guiLoggedFirstPaint = true;
+                    JPB_HLOG("gui: first WM_PAINT dispatched hwnd=%p tid=%lu",
+                             static_cast<void*>(msg.hwnd),
+                             static_cast<unsigned long>(GetCurrentThreadId()));
+                }
+                break;
+            case WM_ERASEBKGND: ++ctx.guiEraseCount; break;
+            case WM_SHOWWINDOW: ++ctx.guiShowCount; break;
+            case WM_SIZE: ++ctx.guiSizeCount; break;
+            default: break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
 inline void queryEditorRectGui(HelperContext& ctx) {
     if (!ctx.effect || !ctx.effect->dispatcher) return;
     void* rectPtr = nullptr;
@@ -1158,15 +1495,9 @@ inline void queryEditorRectGui(HelperContext& ctx) {
 inline DWORD WINAPI guiThreadProc(LPVOID param) {
     HelperContext& ctx = *reinterpret_cast<HelperContext*>(param);
 
-    // Per-monitor-v2 DPI awareness for the thread that owns the plug-in UI.
-    using SetThreadDpiAwarenessContextFn = HANDLE(WINAPI*)(HANDLE);
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (user32) {
-        FARPROC rawDpi = GetProcAddress(user32, "SetThreadDpiAwarenessContext");
-        SetThreadDpiAwarenessContextFn setDpi = nullptr;
-        if (rawDpi) std::memcpy(&setDpi, &rawDpi, sizeof(setDpi));
-        if (setDpi) setDpi(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
-    }
+    // Per-monitor-v2 DPI awareness until the first effEditOpen, where the
+    // thread is switched to the host window's own DPI awareness context.
+    matchThreadDpiToHost(nullptr);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     bool editorOpen = false;
@@ -1178,11 +1509,7 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
         if (w == WAIT_OBJECT_0 + 1) break;
 
         if (w == WAIT_TIMEOUT) {
-            MSG msg;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            pumpGuiMessages(ctx);
             if (editorOpen && ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
                 DWORD code = 0;
                 JPB_SEH_TRY {
@@ -1193,15 +1520,26 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
                     editorOpen = false;
                 }
             }
+            if (editorOpen && ctx.guiOpenTick != 0 && !ctx.guiLoggedStats &&
+                GetTickCount64() - ctx.guiOpenTick >= 1000) {
+                ctx.guiLoggedStats = true;
+                const HWND c = ctx.guiContainer;
+                logWindowInfo("gui: 1s container", c);
+                const int cc = logChildWindows("gui: 1s children", c, 16);
+                JPB_HLOG("gui: 1s stats msgs=%llu paint=%llu erase=%llu show=%llu size=%llu "
+                         "containerVisible=%d childCount=%d",
+                         static_cast<unsigned long long>(ctx.guiMsgCount),
+                         static_cast<unsigned long long>(ctx.guiPaintCount),
+                         static_cast<unsigned long long>(ctx.guiEraseCount),
+                         static_cast<unsigned long long>(ctx.guiShowCount),
+                         static_cast<unsigned long long>(ctx.guiSizeCount),
+                         (c && IsWindow(c) && IsWindowVisible(c)) ? 1 : 0, cc);
+            }
             continue;
         }
         if (w != WAIT_OBJECT_0) break;
 
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        pumpGuiMessages(ctx);
 
         int cmd = ctx.guiCommand.exchange(0);
         if (cmd == kGuiCmdQuit) break;
@@ -1210,20 +1548,124 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
         if (cmd == kGuiCmdOpen) {
             DWORD code = 0;
             VstIntPtr ret = 0;
-            HWND parent = ctx.guiParentHwnd;
+            HWND host = ctx.guiParentHwnd;
+            HWND container = nullptr;
+            int ew = 0;
+            int eh = 0;
+            const bool hostValid = host && IsWindow(host);
+            if (ctx.guiContainer) destroyEditorContainer(ctx);
+            logWindowInfo("gui: editOpen host", host);
+            matchThreadDpiToHost(hostValid ? host : nullptr);
+
             if (ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
+                queryEditorRectGui(ctx);
+                ew = static_cast<int>(ctx.guiRectRight.load() - ctx.guiRectLeft.load());
+                eh = static_cast<int>(ctx.guiRectBottom.load() - ctx.guiRectTop.load());
+                if (ew <= 0 || eh <= 0) {
+                    ew = 480;
+                    eh = 320;
+                }
+                if (ensureEditorContainerClass()) {
+                    SetLastError(0);
+                    container = CreateWindowExW(0, kEditorContainerClass, L"",
+                                                WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                                -32000, -32000, ew, eh, nullptr, nullptr,
+                                                GetModuleHandleW(nullptr), nullptr);
+                    if (container) {
+                        ctx.guiContainer = container;
+                        ctx.guiHostHwnd = hostValid ? host : nullptr;
+                        JPB_HLOG("gui: container created hwnd=%p size=%dx%d",
+                                 static_cast<void*>(container), ew, eh);
+                    } else {
+                        JPB_HLOG("gui: CreateWindowExW(container) failed err=%lu",
+                                 static_cast<unsigned long>(GetLastError()));
+                    }
+                }
+                HWND parentForPlugin = container ? container : host;
+                SetLastError(0);
                 JPB_SEH_TRY {
-                    ret = ctx.effect->dispatcher(ctx.effect, effEditOpen, 0, 0, parent, 0.0f);
+                    ret = ctx.effect->dispatcher(ctx.effect, effEditOpen, 0, 0, parentForPlugin,
+                                                 0.0f);
                 }
                 JPB_SEH_EXCEPT(code) {
                     ret = 0;
                 }
+                const DWORD openErr = GetLastError();
+                JPB_HLOG("gui: effEditOpen parent=%p (ownContainer=%d hostValid=%d) ret=%lld err=%lu",
+                         static_cast<void*>(parentForPlugin), container ? 1 : 0,
+                         hostValid ? 1 : 0, static_cast<long long>(ret),
+                         static_cast<unsigned long>(openErr));
             }
             if (code != 0) {
                 guiThreadCrash(ctx, code);
                 ret = 0;
             }
             editorOpen = (ret != 0);
+            if (editorOpen && container) {
+                logChildWindows("gui: children after effEditOpen", container, 16);
+                bool embedded = false;
+                if (hostValid) {
+                    embedded = embedContainerInHost(container, host, ew, eh);
+                    if (embedded) ctx.guiHostHwnd = host;
+                } else {
+                    JPB_HLOG("gui: host hwnd invalid (%p): container stays hidden top-level",
+                             static_cast<void*>(host));
+                }
+                // Some editors report their final size only after effEditOpen.
+                queryEditorRectGui(ctx);
+                const int ew2 = static_cast<int>(ctx.guiRectRight.load() - ctx.guiRectLeft.load());
+                const int eh2 = static_cast<int>(ctx.guiRectBottom.load() - ctx.guiRectTop.load());
+                if (ew2 > 0 && eh2 > 0 && (ew2 != ew || eh2 != eh)) {
+                    ew = ew2;
+                    eh = eh2;
+                    if (embedded) {
+                        SetWindowPos(container, nullptr, 0, 0, ew, eh,
+                                     SWP_NOZORDER | SWP_NOACTIVATE);
+                        JPB_HLOG("gui: container resized after open to %dx%d", ew, eh);
+                    }
+                }
+                if (ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
+                    // Many VST2 editors (SynthEdit, old VSTGUI) show or lay out
+                    // their UI on effEditTop: always send it right after open.
+                    DWORD topCode = 0;
+                    JPB_SEH_TRY {
+                        ctx.effect->dispatcher(ctx.effect, effEditTop, 0, 0, nullptr, 0.0f);
+                    }
+                    JPB_SEH_EXCEPT(topCode) {
+                    }
+                    DWORD idleCode = 0;
+                    JPB_SEH_TRY {
+                        ctx.effect->dispatcher(ctx.effect, effEditIdle, 0, 0, nullptr, 0.0f);
+                    }
+                    JPB_SEH_EXCEPT(idleCode) {
+                    }
+                    JPB_HLOG("gui: effEditTop/effEditIdle sent (topSEH=0x%lX idleSEH=0x%lX)",
+                             static_cast<unsigned long>(topCode),
+                             static_cast<unsigned long>(idleCode));
+                    if (topCode != 0) guiThreadCrash(ctx, topCode);
+                    if (idleCode != 0) guiThreadCrash(ctx, idleCode);
+                }
+                if (embedded) {
+                    logChildWindows("gui: children after embed", container, 16);
+                    RedrawWindow(container, nullptr, nullptr,
+                                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW |
+                                     RDW_FRAME);
+                    UpdateWindow(container);
+                }
+                ctx.guiOpenTick = GetTickCount64();
+                ctx.guiMsgCount = 0;
+                ctx.guiPaintCount = 0;
+                ctx.guiEraseCount = 0;
+                ctx.guiShowCount = 0;
+                ctx.guiSizeCount = 0;
+                ctx.guiLoggedFirstPaint = false;
+                ctx.guiLoggedStats = false;
+            } else if (!editorOpen) {
+                if (container) {
+                    ctx.guiContainer = container;
+                    destroyEditorContainer(ctx);
+                }
+            }
             ctx.editorOpen.store(editorOpen);
             ctx.guiResult.store(static_cast<uint32_t>(ret));
             if (editorOpen) {
@@ -1240,11 +1682,48 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
                     guiThreadCrash(ctx, code);
                 }
             }
+            destroyEditorContainer(ctx);
             editorOpen = false;
+            ctx.guiOpenTick = 0;
             ctx.editorOpen.store(false);
             ctx.guiResult.store(1);
             fetchAnd32(ctx.shm->gui.flags, ~static_cast<uint32_t>(kGuiEditorOpen),
                        std::memory_order_acq_rel);
+        } else if (cmd == kGuiCmdResize) {
+            const int rw = ctx.guiResizeW;
+            const int rh = ctx.guiResizeH;
+            if (rw > 0 && rh > 0) {
+                ctx.guiRectLeft.store(0);
+                ctx.guiRectTop.store(0);
+                ctx.guiRectRight.store(rw);
+                ctx.guiRectBottom.store(rh);
+                if (ctx.shm) {
+                    GuiChannel& g = ctx.shm->gui;
+                    g.width = rw;
+                    g.height = rh;
+                    g.right = g.left + rw;
+                    g.bottom = g.top + rh;
+                    fetchOr32(g.flags, kGuiRectValid, std::memory_order_acq_rel);
+                }
+                if (ctx.guiContainer && IsWindow(ctx.guiContainer)) {
+                    SetWindowPos(ctx.guiContainer, nullptr, 0, 0, rw, rh,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    RedrawWindow(ctx.guiContainer, nullptr, nullptr,
+                                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                    JPB_HLOG("gui: host resize container=%p -> %dx%d",
+                             static_cast<void*>(ctx.guiContainer), rw, rh);
+                }
+                if (editorOpen && ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
+                    DWORD idleCode = 0;
+                    JPB_SEH_TRY {
+                        ctx.effect->dispatcher(ctx.effect, effEditIdle, 0, 0, nullptr, 0.0f);
+                    }
+                    JPB_SEH_EXCEPT(idleCode) {
+                        guiThreadCrash(ctx, idleCode);
+                    }
+                }
+            }
+            ctx.guiResult.store(1);
         } else if (cmd == kGuiCmdIdle) {
             if (editorOpen && ctx.effect && !ctx.pluginDead.load(std::memory_order_acquire)) {
                 DWORD code = 0;
@@ -1269,6 +1748,7 @@ inline DWORD WINAPI guiThreadProc(LPVOID param) {
         JPB_SEH_EXCEPT(code) {
         }
     }
+    destroyEditorContainer(ctx);
     CoUninitialize();
     return 0;
 }
@@ -1292,7 +1772,7 @@ inline bool sendGuiCommand(HelperContext& ctx, int cmd, HWND parent, uint32_t ti
                            uint32_t& result) {
     result = 0;
     if (!ctx.guiThread || !ctx.guiWakeEvent || !ctx.guiDoneEvent) return false;
-    ctx.guiParentHwnd = parent;
+    if (parent) ctx.guiParentHwnd = parent;
     ResetEvent(ctx.guiDoneEvent);
     ctx.guiCommand.store(cmd);
     SetEvent(ctx.guiWakeEvent);
@@ -1648,6 +2128,18 @@ inline void serviceControlRequest(HelperContext& ctx) {
                     fetchAnd32(s.gui.flags, ~static_cast<uint32_t>(kGuiEditorOpen));
                     result = (sent && ok) ? 1 : 0;
                     if (!sent) appendReply("editor close timeout");
+                    break;
+                }
+                case CallKind::kEditResize: {
+                    // index = width, value = height (IPlugView::onSize from the host)
+                    ctx.guiResizeW = index;
+                    ctx.guiResizeH = static_cast<int32_t>(value);
+                    uint32_t ok = 0;
+                    bool sent = sendGuiCommand(ctx, kGuiCmdResize, nullptr, 2000, ok);
+                    JPB_HLOG("editResize: %dx%d sent=%d ok=%u", index,
+                             static_cast<int>(value), sent ? 1 : 0, ok);
+                    result = (sent && ok) ? 1 : 0;
+                    if (!sent) appendReply("editor resize timeout");
                     break;
                 }
                 case CallKind::kEditIdle: {

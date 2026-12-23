@@ -125,7 +125,8 @@ enum class CallKind : uint32_t {
     kQueryStatus = 38,
     kSetProgramNameByPtr = 39,
     kEditKeyDown = 40,   // index = char16, value = virtual key, opt = modifiers
-    kEditKeyUp = 41
+    kEditKeyUp = 41,
+    kEditResize = 42     // index = width, value = height (IPlugView::onSize)
 };
 
 enum CallState : uint32_t {
